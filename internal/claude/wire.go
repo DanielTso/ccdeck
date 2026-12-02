@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/DanielTso/ccdeck/internal/core"
@@ -181,4 +184,29 @@ func blocks(content json.RawMessage) (text string, isString bool, bs []wireBlock
 		}
 	}
 	return "", false, bs
+}
+
+// readFileBounded reads a regular file up to maxBytes, returning an error if
+// it is not a regular file or exceeds maxBytes.
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }() // read-only
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s: larger than %d bytes", path, maxBytes)
+	}
+	return data, nil
 }

@@ -3,7 +3,6 @@ package claude
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -51,6 +50,11 @@ func (c Catalog) Window(model string) int64 {
 	return w
 }
 
+const (
+	maxCatalogBytes = 16 << 20
+	maxConfigBytes  = 32 << 20
+)
+
 // ReadCatalog reads every model-catalog file in dir
 // (cache/model-catalog under the Claude directory). Files that are not
 // catalogs are ignored. A missing dir is an empty catalog, not an error.
@@ -61,7 +65,7 @@ func ReadCatalog(dir string) (Catalog, error) {
 	}
 	c := Catalog{}
 	for _, f := range files {
-		data, err := os.ReadFile(f)
+		data, err := readFileBounded(f, maxCatalogBytes)
 		if err != nil {
 			continue
 		}
@@ -171,7 +175,7 @@ func (c *wireCosts) price(webSearch float64) Price {
 // positive threshold, is left out. A missing file is an error satisfying
 // errors.Is(err, fs.ErrNotExist).
 func ReadPrices(configFile string) (prices Prices, thresholds Thresholds, err error) {
-	data, err := os.ReadFile(configFile)
+	data, err := readFileBounded(configFile, maxConfigBytes)
 	if err != nil {
 		return nil, nil, err
 	}

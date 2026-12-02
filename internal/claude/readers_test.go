@@ -235,3 +235,35 @@ func TestPrices(t *testing.T) {
 		t.Errorf("missing config: err = %v", err)
 	}
 }
+
+func TestBoundedReads(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small.json")
+	if err := os.WriteFile(small, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := readFileBounded(small, 11); err != nil || string(data) != `{"ok":true}` {
+		t.Errorf("exact limit: got %q, %v", data, err)
+	}
+	if _, err := readFileBounded(small, 10); err == nil {
+		t.Error("oversized file: want error")
+	}
+	if _, err := readFileBounded(dir, 100); err == nil {
+		t.Error("directory: want error")
+	}
+
+	hist := filepath.Join(dir, "history.jsonl")
+	line := `{"display":"hello","timestamp":1768039200000,"sessionId":"s1"}` + "\n"
+	if err := os.WriteFile(hist, []byte(line+line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := readHistory(hist, int64(len(line)*2)); err != nil || len(hits) != 2 {
+		t.Errorf("history at limit: len=%d, err=%v", len(hits), err)
+	}
+	if _, err := readHistory(hist, int64(len(line))); err == nil {
+		t.Error("oversized history: want error")
+	}
+	if _, err := readHistory(dir, 1024); err == nil {
+		t.Error("history directory: want error")
+	}
+}

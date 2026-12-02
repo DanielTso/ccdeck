@@ -193,13 +193,11 @@ func runWrapped(ctx context.Context, command string, stdin []byte, timeout time.
 	var buf cappedBuffer
 	c.Stdout = &buf
 	c.WaitDelay = wrapWaitDelay
-	ownGroup(c)
+	kill := ownGroup(c)
 	err := c.Run()
 	s := buf.b.String()
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) || ctx.Err() != nil || buf.over || strings.TrimSpace(s) == "" {
-		if c.Process != nil {
-			killGroup(c)
-		}
+		kill()
 		return "", false
 	}
 	if !strings.HasSuffix(s, "\n") {

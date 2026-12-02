@@ -4,20 +4,25 @@ package cmd
 
 import (
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 )
 
-// ownGroup starts c in a process group of its own and makes cancelling it
-// kill the whole group, so a wrapped command that started children of its
-// own leaves nothing running when it is cut off.
-func ownGroup(c *exec.Cmd) {
+// ownGroup starts c in a process group of its own, cancels it by killing the
+// whole group, and returns a cleanup function that kills any remaining
+// members once c has been waited for when Cancel did not already run. While
+// any member is left the group keeps its id; skipping the post-wait kill
+// when Cancel already ran avoids signalling a reaped pid/pgid a second time.
+func ownGroup(c *exec.Cmd) func() {
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
+	var killed atomic.Bool
+	c.Cancel = func() error {
+		killed.Store(true)
+		return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+	}
+	return func() {
+		if !killed.Load() && c.Process != nil {
+			_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+		}
+	}
 }
-
-// killGroup kills what is left of c's process group once c has been
-// waited for, so that a command that failed leaves nothing it started
-// running. While any member is left the group keeps its id; when none is,
-// the id could only name another group after the kernel's pid counter
-// wrapped around in the moment since Wait returned.
-func killGroup(c *exec.Cmd) { _ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }

@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-02
+
+### Fixed
+
+- Guarded `internal/meter` JSON number decoding against empty slices.
+- Avoided signalling a wrapped `ccdeck statusline` command's process group a second time after `Wait` when cancellation already terminated the group.
+- Added regular-file checks and size bounds when reading `history.jsonl` (64 MiB), `cache/model-catalog/*.json` (16 MiB), `.claude.json` price cache (32 MiB), and subagent `.meta.json` files (1 MiB).
+
 ## [0.1.3] - 2026-11-19
 
 ### Changed

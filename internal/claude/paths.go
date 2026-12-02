@@ -175,9 +175,11 @@ type SubagentMeta struct {
 	ToolUseID   string `json:"toolUseId"`
 }
 
+const maxMetaBytes = 1 << 20
+
 // ReadSubagentMeta reads a subagent's .meta.json file.
 func ReadSubagentMeta(path string) (SubagentMeta, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, maxMetaBytes)
 	if err != nil {
 		return SubagentMeta{}, err
 	}

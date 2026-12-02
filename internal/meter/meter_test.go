@@ -509,3 +509,15 @@ func TestDir(t *testing.T) {
 		t.Errorf("Dir = %q, %v", got, err)
 	}
 }
+
+func TestNumUnmarshalEmpty(t *testing.T) {
+	var n num
+	for _, b := range [][]byte{nil, {}} {
+		if err := n.UnmarshalJSON(b); err != nil {
+			t.Fatalf("UnmarshalJSON(%q): %v", b, err)
+		}
+		if n.ok {
+			t.Errorf("UnmarshalJSON(%q): got ok=true, want false", b)
+		}
+	}
+}

@@ -229,7 +229,7 @@ type num struct {
 // UnmarshalJSON implements json.Unmarshaler. It never fails.
 func (n *num) UnmarshalJSON(b []byte) error {
 	var f float64
-	if b[0] != 'n' && json.Unmarshal(b, &f) == nil {
+	if len(b) > 0 && b[0] != 'n' && json.Unmarshal(b, &f) == nil {
 		n.v, n.ok = f, true
 	}
 	return nil
