@@ -196,7 +196,11 @@ func TestUpdaterFullUpdateAndSymlink(t *testing.T) {
 		t.Fatalf("update failed: %v", err)
 	}
 
-	wantOut := fmt.Sprintf("updated ccdeck: v0.1.0 -> v0.2.0 (%s)\n", realBin)
+	wantPath, err := filepath.EvalSymlinks(realBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOut := fmt.Sprintf("updated ccdeck: v0.1.0 -> v0.2.0 (%s)\n", wantPath)
 	if out.String() != wantOut {
 		t.Errorf("output = %q, want %q", out.String(), wantOut)
 	}
