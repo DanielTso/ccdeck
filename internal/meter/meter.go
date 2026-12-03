@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -163,25 +164,25 @@ func Decode(data []byte, now time.Time) (Input, error) {
 	m := &in.Meter
 	m.At = now
 	cw := w.ContextWindow
-	if n, ok := number(cw.Size, 0, 1e9); ok {
+	if n, ok := number(cw.Size, 0, maxContextWindow); ok {
 		m.ContextWindow = int64(n)
 	}
-	if n, ok := number(cw.TotalInputTokens, 0, 1e10); ok {
+	if n, ok := number(cw.TotalInputTokens, 0, maxContextTokens); ok {
 		m.ContextTokens = int64(n)
 	}
 	// Claude Code reports a used percentage of 0 with no tokens, not null,
 	// after a compaction until the next API response. A context is never
 	// empty, so that is no figure.
-	if p, ok := number(cw.UsedPercentage, 0, 100); ok && (p > 0 || m.ContextTokens > 0) {
+	if p, ok := number(cw.UsedPercentage, 0, maxContextPercent); ok && (p > 0 || m.ContextTokens > 0) {
 		m.ContextPercent, m.HasContext = p, true
 	}
-	if c, ok := number(w.Cost.TotalCostUSD, 0, 1e7); ok {
+	if c, ok := number(w.Cost.TotalCostUSD, 0, maxCostUSD); ok {
 		m.CostUSD, in.HasCost = c, true
 	}
-	if n, ok := number(w.Cost.TotalLinesAdded, 0, 1e9); ok {
+	if n, ok := number(w.Cost.TotalLinesAdded, 0, maxLines); ok {
 		m.LinesAdded = int(n)
 	}
-	if n, ok := number(w.Cost.TotalLinesRemoved, 0, 1e9); ok {
+	if n, ok := number(w.Cost.TotalLinesRemoved, 0, maxLines); ok {
 		m.LinesRemoved = int(n)
 	}
 	rl := w.RateLimits
@@ -193,7 +194,52 @@ func Decode(data []byte, now time.Time) (Input, error) {
 			in.Limits = append(in.Limits, l)
 		}
 	}
+	in.Report = sanitizeReport(in.Report)
 	return in, nil
+}
+
+const (
+	maxContextPercent = 100
+	maxContextWindow  = 1e9
+	maxContextTokens  = 1e10
+	maxCostUSD        = 1e7
+	maxLines          = 1e9
+	maxLimitPercent   = 1000
+	maxLimitUSD       = 1e9
+)
+
+func clampFloat(v, lo, hi float64) float64 {
+	if math.IsNaN(v) {
+		return lo
+	}
+	return min(max(v, lo), hi)
+}
+
+func sanitizeReport(r Report) Report {
+	m := &r.Meter
+	m.ContextPercent = clampFloat(m.ContextPercent, 0, maxContextPercent)
+	m.ContextWindow = int64(clampFloat(float64(m.ContextWindow), 0, maxContextWindow))
+	m.ContextTokens = int64(clampFloat(float64(m.ContextTokens), 0, maxContextTokens))
+	m.CostUSD = clampFloat(m.CostUSD, 0, maxCostUSD)
+	m.LinesAdded = int(clampFloat(float64(m.LinesAdded), 0, maxLines))
+	m.LinesRemoved = int(clampFloat(float64(m.LinesRemoved), 0, maxLines))
+	var limits []core.RateLimit
+	for _, l := range r.Limits {
+		switch l.Window {
+		case Window5h, Window7d, WindowSpend:
+			l.UsedPercent = clampFloat(l.UsedPercent, 0, maxLimitPercent)
+			if l.Window == WindowSpend {
+				l.UsedUSD = clampFloat(l.UsedUSD, 0, maxLimitUSD)
+				l.LimitUSD = clampFloat(l.LimitUSD, 0, maxLimitUSD)
+				l.Period = period(l.Period)
+			} else {
+				l.UsedUSD, l.LimitUSD, l.Period = 0, 0, ""
+			}
+			limits = append(limits, l)
+		}
+	}
+	r.Limits = limits
+	return r
 }
 
 // limit turns one input window into a RateLimit. A window without a used
@@ -202,7 +248,7 @@ func (w *wireWindow) limit(name string) (core.RateLimit, bool) {
 	if w == nil {
 		return core.RateLimit{}, false
 	}
-	used, ok := number(w.UsedPercentage, 0, 1000)
+	used, ok := number(w.UsedPercentage, 0, maxLimitPercent)
 	if !ok {
 		return core.RateLimit{}, false
 	}
@@ -211,8 +257,8 @@ func (w *wireWindow) limit(name string) (core.RateLimit, bool) {
 		l.ResetsAt = time.Unix(int64(s), 0).UTC()
 	}
 	if name == WindowSpend {
-		l.UsedUSD, _ = number(w.UsedUSD, 0, 1e9)
-		l.LimitUSD, _ = number(w.LimitUSD, 0, 1e9)
+		l.UsedUSD, _ = number(w.UsedUSD, 0, maxLimitUSD)
+		l.LimitUSD, _ = number(w.LimitUSD, 0, maxLimitUSD)
 		l.Period = period(w.Period)
 	}
 	return l, true
@@ -228,8 +274,9 @@ type num struct {
 
 // UnmarshalJSON implements json.Unmarshaler. It never fails.
 func (n *num) UnmarshalJSON(b []byte) error {
+	*n = num{}
 	var f float64
-	if len(b) > 0 && b[0] != 'n' && json.Unmarshal(b, &f) == nil {
+	if len(b) > 0 && !bytes.Equal(b, []byte("null")) && json.Unmarshal(b, &f) == nil {
 		n.v, n.ok = f, true
 	}
 	return nil
@@ -240,7 +287,7 @@ func number(n num, lo, hi float64) (float64, bool) {
 	if !n.ok {
 		return 0, false
 	}
-	return min(max(n.v, lo), hi), true
+	return clampFloat(n.v, lo, hi), true
 }
 
 // period keeps the spend periods Claude Code documents and drops anything
@@ -426,29 +473,23 @@ func decodeFile(data []byte) (Report, error) {
 	if f.V != Version || !ValidID(f.Session) || f.At.IsZero() {
 		return Report{}, errFormat
 	}
-	clamp := func(v, lo, hi float64) float64 { return min(max(v, lo), hi) }
 	r := Report{SessionID: f.Session, Meter: core.Meter{
 		At:             f.At,
 		HasContext:     f.Context.Has,
-		ContextPercent: clamp(f.Context.Percent, 0, 100),
-		ContextWindow:  int64(clamp(float64(f.Context.Window), 0, 1e9)),
-		ContextTokens:  int64(clamp(float64(f.Context.Tokens), 0, 1e10)),
-		CostUSD:        clamp(f.Cost.USD, 0, 1e7),
-		LinesAdded:     int(clamp(float64(f.Cost.LinesAdded), 0, 1e9)),
-		LinesRemoved:   int(clamp(float64(f.Cost.LinesRemoved), 0, 1e9)),
+		ContextPercent: f.Context.Percent,
+		ContextWindow:  f.Context.Window,
+		ContextTokens:  f.Context.Tokens,
+		CostUSD:        f.Cost.USD,
+		LinesAdded:     f.Cost.LinesAdded,
+		LinesRemoved:   f.Cost.LinesRemoved,
 	}}
 	for _, l := range f.Limits {
-		switch l.Window {
-		case Window5h, Window7d, WindowSpend:
-		default:
-			continue
-		}
 		r.Limits = append(r.Limits, core.RateLimit{
-			Window: l.Window, UsedPercent: clamp(l.Used, 0, 1000), ResetsAt: l.ResetsAt,
-			UsedUSD: clamp(l.UsedUSD, 0, 1e9), LimitUSD: clamp(l.LimitUSD, 0, 1e9), Period: period(l.Period),
+			Window: l.Window, UsedPercent: l.Used, ResetsAt: l.ResetsAt,
+			UsedUSD: l.UsedUSD, LimitUSD: l.LimitUSD, Period: l.Period,
 		})
 	}
-	return r, nil
+	return sanitizeReport(r), nil
 }
 
 // fileName is the state file of a session.
@@ -463,23 +504,7 @@ const tempPrefix = ".tmp-"
 // rename, so a reader, or a run killed at any point, sees the old file or
 // the new one and never a partial one. A killed run can leave a temporary
 // file behind, which readers ignore and Cleanup removes.
-func Write(dir string, r Report) error { return write(dir, r, nil) }
-
-// stage names a point in write where a test can stop it, as a kill would.
-type stage int
-
-const (
-	stageCreated stage = iota // the temporary file exists, empty
-	stagePartial              // half the data is written
-	stageWritten              // all data is written, the file is open
-	stageClosed               // the file is closed, not yet renamed
-)
-
-var errStopped = errors.New("meter: stopped")
-
-// write is Write with a test hook: when stop returns true at a stage,
-// write returns at once, leaving everything as a kill would.
-func write(dir string, r Report, stop func(stage) bool) error {
+func Write(dir string, r Report) error {
 	if !ValidID(r.SessionID) {
 		return ErrBadID
 	}
@@ -494,40 +519,24 @@ func write(dir string, r Report, stop func(stage) bool) error {
 	if err != nil {
 		return err
 	}
-	at := func(s stage) bool { return stop != nil && stop(s) }
-	if at(stageCreated) {
-		return errStopped
-	}
 	tmp := f.Name()
-	fail := func(err error) error {
-		_ = f.Close()
-		_ = os.Remove(tmp)
+	keep := false
+	defer func() {
+		if !keep {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
 		return err
-	}
-	half := len(data) / 2
-	if _, err := f.Write(data[:half]); err != nil {
-		return fail(err)
-	}
-	if at(stagePartial) {
-		return errStopped
-	}
-	if _, err := f.Write(data[half:]); err != nil {
-		return fail(err)
-	}
-	if at(stageWritten) {
-		return errStopped
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
-	}
-	if at(stageClosed) {
-		return errStopped
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, fileName(r.SessionID))); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
+	keep = true
 	return nil
 }
 
@@ -538,6 +547,16 @@ func Read(path string) (Report, error) {
 		return Report{}, err
 	}
 	defer func() { _ = f.Close() }() // read-only
+	info, err := f.Stat()
+	if err != nil {
+		return Report{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Report{}, fmt.Errorf("%w: not a regular file", errFormat)
+	}
+	if info.Size() > maxFile {
+		return Report{}, fmt.Errorf("%w: larger than %d bytes", errFormat, maxFile)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxFile+1))
 	if err != nil {
 		return Report{}, err

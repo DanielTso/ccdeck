@@ -179,7 +179,7 @@ func (h *harness) transcript() *transcriptView {
 func (h *harness) setSessions(edit func([]core.Session) []core.Session) {
 	h.t.Helper()
 	ss := edit(slices.Clone(h.m.env.sessions))
-	h.m.env.sessions = ss
+	h.m.env.setSessions(ss)
 	h.send(sessionsMsg{})
 }
 

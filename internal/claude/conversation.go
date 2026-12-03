@@ -1,7 +1,6 @@
 package claude
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/DanielTso/ccdeck/internal/core"
@@ -13,29 +12,14 @@ import (
 // extend it as the file grows. A Conversation is not safe for concurrent
 // use.
 type Conversation struct {
-	entries       []core.Entry
-	threadKnown   bool
-	sidechainFile bool
+	entries []core.Entry
+	thread  threadFilter
 }
 
 // Line adds the entries of one transcript line. It implements Sink.
 func (c *Conversation) Line(_ int64, line []byte) {
-	if len(bytes.TrimSpace(line)) == 0 {
-		return
-	}
-	l, ok := decodeLine(line)
-	if !ok {
-		return
-	}
-	switch l.Type {
-	case "user", "assistant", "system":
-	default:
-		return
-	}
-	if !c.threadKnown {
-		c.threadKnown, c.sidechainFile = true, l.IsSidechain
-	}
-	if l.IsSidechain != c.sidechainFile {
+	l, ok := decodeConversationLine(line)
+	if !ok || !c.thread.accept(&l) {
 		return
 	}
 	c.entries = appendEntries(c.entries, &l)

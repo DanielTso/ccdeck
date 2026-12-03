@@ -260,7 +260,10 @@ func (a *Accumulator) textOf(l *wireLine) (textKind, string) {
 // isMain reports whether a conversation line belongs to the file's main
 // thread. Old transcripts interleave sidechain lines into the main file.
 func (a *Accumulator) isMain(l *wireLine) bool {
-	return !a.st.ThreadKnown || l.IsSidechain == a.st.SidechainFile
+	tf := threadFilter{known: a.st.ThreadKnown, sidechainFile: a.st.SidechainFile}
+	main := tf.accept(l)
+	a.st.ThreadKnown, a.st.SidechainFile = tf.known, tf.sidechainFile
+	return main
 }
 
 // Line folds one transcript line. It implements Sink.
@@ -306,9 +309,7 @@ func (a *Accumulator) setText(l *wireLine, offset int64) {
 // conversation folds a user, assistant or system line.
 func (a *Accumulator) conversation(l *wireLine, offset int64) {
 	st := &a.st
-	if !st.ThreadKnown {
-		st.ThreadKnown, st.SidechainFile = true, l.IsSidechain
-	}
+	main := a.isMain(l)
 	t := l.time()
 	if !t.IsZero() {
 		if st.StartedAt.IsZero() || t.Before(st.StartedAt) {
@@ -318,7 +319,6 @@ func (a *Accumulator) conversation(l *wireLine, offset int64) {
 			st.LastActivity = t
 		}
 	}
-	main := a.isMain(l)
 	if main {
 		if st.ProjectDir == "" {
 			st.ProjectDir = l.CWD
@@ -329,9 +329,14 @@ func (a *Accumulator) conversation(l *wireLine, offset int64) {
 	switch l.Type {
 	case "user":
 		if main {
-			if k, _, _ := classifyUser(l); k == userPrompt {
+			if k, text, _ := classifyUser(l); k == userPrompt {
 				st.Turns++
-				a.setText(l, offset)
+				if prompt := oneLine(text, summaryRunes); prompt != "" {
+					if st.Text.FirstPrompt == noLine {
+						a.text.firstPrompt, st.Text.FirstPrompt = prompt, offset
+					}
+					a.text.lastPrompt, st.Text.LastPrompt = prompt, offset
+				}
 			}
 		}
 	case "assistant":
@@ -368,8 +373,13 @@ func (a *Accumulator) assistant(l *wireLine, t time.Time, main bool) {
 		// the earlier line's, so the message is counted once. The lines of
 		// a message repeat its usage, so the first line's tier key stands.
 		a.addUsage(t, st.Last.Model, sub(u, st.Last.Usage))
-		if st.Last.Sampled && len(st.Recent) > 0 {
-			st.Recent[len(st.Recent)-1].Tokens = u.Fresh()
+		if main {
+			if st.Last.Sampled && len(st.Recent) > 0 {
+				st.Recent[len(st.Recent)-1].Tokens = u.Fresh()
+			} else if !st.Last.Sampled && !t.IsZero() {
+				a.sample(core.Sample{Time: t, Tokens: u.Fresh()})
+				st.Last.Sampled = true
+			}
 		}
 		st.Last.Usage = u
 	} else {
@@ -391,14 +401,16 @@ func (a *Accumulator) assistant(l *wireLine, t time.Time, main bool) {
 	if !main {
 		return
 	}
-	if t.After(st.ContextAt) {
-		st.ContextAt = t
-	}
 	if !strings.HasPrefix(m.Model, "<") && m.Model != "" {
 		st.Model = m.Model
 	}
 	if ctx := u.Input + u.CacheRead + u.CacheWrite5m + u.CacheWrite1h; ctx > 0 {
-		st.ContextTokens = ctx
+		if t.After(st.ContextAt) {
+			st.ContextAt = t
+		}
+		if t.IsZero() || !t.Before(st.ContextAt) {
+			st.ContextTokens = ctx
+		}
 	}
 	_, _, bs := blocks(m.Content)
 	for _, b := range bs {

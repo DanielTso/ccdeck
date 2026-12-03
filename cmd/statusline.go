@@ -190,13 +190,13 @@ func runWrapped(ctx context.Context, command string, stdin []byte, timeout time.
 	defer cancel()
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	c.Stdin = bytes.NewReader(stdin)
-	var buf cappedBuffer
+	buf := cappedBuffer{onOver: cancel}
 	c.Stdout = &buf
 	c.WaitDelay = wrapWaitDelay
 	kill := ownGroup(c)
 	err := c.Run()
 	s := buf.b.String()
-	if err != nil && !errors.Is(err, exec.ErrWaitDelay) || ctx.Err() != nil || buf.over || strings.TrimSpace(s) == "" {
+	if (err != nil && !errors.Is(err, exec.ErrWaitDelay)) || ctx.Err() != nil || buf.over || strings.TrimSpace(s) == "" {
 		kill()
 		return "", false
 	}
@@ -207,16 +207,20 @@ func runWrapped(ctx context.Context, command string, stdin []byte, timeout time.
 }
 
 // cappedBuffer keeps the first wrapOutputMax bytes written to it and notes
-// when there were more.
+// when there were more, cancelling the command via onOver.
 type cappedBuffer struct {
-	b    bytes.Buffer
-	over bool
+	b      bytes.Buffer
+	over   bool
+	onOver func()
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
 	if room := wrapOutputMax - c.b.Len(); len(p) > room {
 		c.over = true
 		c.b.Write(p[:max(room, 0)])
+		if c.onOver != nil {
+			c.onOver()
+		}
 		return len(p), nil
 	}
 	return c.b.Write(p)
@@ -244,12 +248,6 @@ func useColor(getenv func(string) string) bool {
 	return getenv("NO_COLOR") == "" && getenv("TERM") != "dumb"
 }
 
-// linePart is one element of the status line.
-type linePart struct {
-	text string
-	warn bool // at or above warnPercent: shown with "!" and, with colour, in bold red
-}
-
 // formatLine builds the status line: model, context fill, cost, and the
 // tightest rate-limit window with its reset time, fitted to width cells by
 // dropping the reset time, then the cost, then the model.
@@ -258,38 +256,55 @@ func formatLine(in meter.Input, now time.Time, width int, color bool) string {
 	if model == "" {
 		model = in.ModelID
 	}
-	var ctxPart, costPart, limitPart, resetPart *linePart
-	if m := in.Meter; m.HasContext {
-		pct := math.Floor(m.ContextPercent)
-		ctxPart = &linePart{text: fmt.Sprintf("ctx %.0f%%", pct), warn: pct >= warnPercent}
-		if ctxPart.warn {
-			ctxPart.text += "!"
+	render := func(withModel, withCost, withReset bool) (plain, styled string) {
+		var p, s []string
+		add := func(text string, warn bool) {
+			p = append(p, text)
+			if color && warn {
+				text = "\x1b[1;31m" + text + "\x1b[0m"
+			}
+			s = append(s, text)
 		}
-	}
-	if in.HasCost {
-		costPart = &linePart{text: fmt.Sprintf("$%.2f", in.Meter.CostUSD)}
-	}
-	if l, ok := meter.Tightest(in.Limits, now); ok {
-		pct := math.Floor(l.UsedPercent)
-		limitPart = &linePart{text: fmt.Sprintf("%s %.0f%%", l.Window, pct), warn: pct >= warnPercent}
-		if limitPart.warn {
-			limitPart.text += "!"
+		if withModel && model != "" {
+			add(model, false)
 		}
-		if !l.ResetsAt.IsZero() {
-			resetPart = &linePart{text: "resets in " + until(now, l.ResetsAt)}
+		if m := in.Meter; m.HasContext {
+			pct := math.Floor(m.ContextPercent)
+			txt := fmt.Sprintf("ctx %.0f%%", pct)
+			if pct >= warnPercent {
+				txt += "!"
+			}
+			add(txt, pct >= warnPercent)
 		}
-	}
-	var modelPart *linePart
-	if model != "" {
-		modelPart = &linePart{text: model}
-	}
-
-	for _, drop := range []**linePart{nil, &resetPart, &costPart, &modelPart} {
-		if drop != nil {
-			*drop = nil
+		if withCost && in.HasCost {
+			add(fmt.Sprintf("$%.2f", in.Meter.CostUSD), false)
 		}
-		parts := []*linePart{modelPart, ctxPart, costPart, limitPart}
-		plain, styled := joinParts(parts, resetPart, color)
+		if l, ok := meter.Tightest(in.Limits, now); ok {
+			pct := math.Floor(l.UsedPercent)
+			txt := fmt.Sprintf("%s %.0f%%", l.Window, pct)
+			if pct >= warnPercent {
+				txt += "!"
+			}
+			pSeg, sSeg := txt, txt
+			if color && pct >= warnPercent {
+				sSeg = "\x1b[1;31m" + txt + "\x1b[0m"
+			}
+			if withReset && !l.ResetsAt.IsZero() {
+				r := " resets in " + until(now, l.ResetsAt)
+				pSeg += r
+				sSeg += r
+			}
+			p, s = append(p, pSeg), append(s, sSeg)
+		}
+		return strings.Join(p, " · "), strings.Join(s, " · ")
+	}
+	for _, cfg := range [][3]bool{
+		{true, true, true},
+		{true, true, false},
+		{true, false, false},
+		{false, false, false},
+	} {
+		plain, styled := render(cfg[0], cfg[1], cfg[2])
 		if plain == "" {
 			return "ccdeck"
 		}
@@ -297,29 +312,8 @@ func formatLine(in meter.Input, now time.Time, width int, color bool) string {
 			return styled
 		}
 	}
-	plain, _ := joinParts([]*linePart{ctxPart, limitPart}, nil, false)
+	plain, _ := render(false, false, false)
 	return ansi.Truncate(plain, width, "…")
-}
-
-// joinParts joins the parts that are present with " · ", the reset time
-// following the limit with a space; plain has no styling.
-func joinParts(parts []*linePart, reset *linePart, color bool) (plain, styled string) {
-	var p, s []string
-	for i, x := range parts {
-		if x == nil {
-			continue
-		}
-		text, st := x.text, x.text
-		if color && x.warn {
-			st = "\x1b[1;31m" + x.text + "\x1b[0m"
-		}
-		if i == len(parts)-1 && reset != nil {
-			text += " " + reset.text
-			st += " " + reset.text
-		}
-		p, s = append(p, text), append(s, st)
-	}
-	return strings.Join(p, " · "), strings.Join(s, " · ")
 }
 
 // until is a compact duration to t: "<1m", "45m", "2h10m", "3d4h".

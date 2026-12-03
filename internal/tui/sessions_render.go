@@ -206,7 +206,7 @@ func (v *sessionsView) renderHits(w, n int) []string {
 			marker = "▌"
 		}
 		project := "—"
-		if s, ok := v.lookup(h.SessionID); ok {
+		if s, ok := v.env.session(h.SessionID); ok {
 			project = projectName(s.ProjectDir)
 		}
 		pw := min(max(w/5, 8), 16)
@@ -381,8 +381,9 @@ func (v *sessionsView) contextLine(s core.Session, w int) string {
 // lines, newest at the bottom.
 func (v *sessionsView) conversation(id string, w, n int) []string {
 	entries, ok := v.entries[id]
-	if !ok {
+	err := v.loadErr[id]
+	if !ok && err == nil {
 		return nil
 	}
-	return convoTail(v.env.st, entries, v.loadErr[id], w, n)
+	return convoTail(v.env.st, entries, err, w, n)
 }

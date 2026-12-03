@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -41,12 +42,13 @@ func stampOf(fi os.FileInfo) fileStamp {
 // file is one transcript, main or subagent, folded as far as it has been
 // read. It is the Sink of its own Tailer.
 type file struct {
-	path    string
-	stamp   fileStamp // when last read
-	acc     *claude.Accumulator
-	days    *dayTracker
-	tail    *claude.Tailer
-	resumed bool // continued from the cache
+	path       string
+	stamp      fileStamp // when last read
+	thresholds claude.Thresholds
+	acc        *claude.Accumulator
+	days       *dayTracker
+	tail       *claude.Tailer
+	resumed    bool // continued from the cache
 }
 
 // Line folds one line into the accumulator, whose usage hook records when
@@ -61,12 +63,22 @@ func (f *file) Reset() {
 	f.days.buckets = dayBuckets{}
 }
 
-// refile makes the next update read the file again from the start, filing
-// usage under the thresholds th.
-func (f *file) refile(th claude.Thresholds) {
-	f.acc.SetThresholds(th)
-	f.tail.Restart(f)
-	f.stamp = fileStamp{}
+// syncFile brings cur up to date under th. If the long-prompt thresholds
+// changed, it re-reads from the start into a new file so cur stays intact
+// if ctx is cancelled mid-read.
+func syncFile(ctx context.Context, cur *file, th claude.Thresholds) (*file, bool, error) {
+	if !maps.Equal(cur.thresholds, th) {
+		nf, err := openFile(ctx, cur.path, nil, th)
+		if ctx.Err() != nil {
+			return cur, false, ctx.Err()
+		}
+		if err != nil {
+			return cur, false, err
+		}
+		return nf, true, nil
+	}
+	c, err := cur.update(ctx)
+	return cur, c, err
 }
 
 // track sets the accumulator and the day buckets that follow its usage.
@@ -90,6 +102,10 @@ func openFile(ctx context.Context, path string, c *cachedFile, th claude.Thresho
 		f.tail = claude.NewTailer(path, 0)
 	}
 	f.acc.SetThresholds(th)
+	f.thresholds = maps.Clone(th)
+	if f.thresholds == nil {
+		f.thresholds = claude.Thresholds{}
+	}
 	_, err := f.update(ctx)
 	return f, err
 }
@@ -213,12 +229,14 @@ func syncSubagents(ctx context.Context, t *tracked, cache map[string]cachedFile,
 			t.subs[sf.Path] = sa
 			changed = true
 		} else {
-			c, err := sa.f.update(ctx)
+			nf, c, err := syncFile(ctx, sa.f, th)
 			if ctx.Err() != nil {
 				return changed || c
 			}
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Warn("index: read subagent", "path", sf.Path, "err", err)
+			} else if err == nil {
+				sa.f = nf
 			}
 			changed = changed || c
 		}

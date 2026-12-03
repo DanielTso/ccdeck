@@ -21,8 +21,9 @@ import (
 type view interface {
 	// Init returns commands to run once at start-up.
 	Init() tea.Cmd
-	// SetSize gives the view its rectangle.
-	SetSize(width, height int)
+	// SetSize gives the view its rectangle and returns any commands the new
+	// size calls for.
+	SetSize(width, height int) tea.Cmd
 	// Update handles a message. Key and mouse messages reach only the
 	// active view (mouse coordinates relative to the view); everything else
 	// reaches every view.
@@ -74,6 +75,7 @@ type env struct {
 	// sessions is the latest snapshot, most recently active first. Views
 	// must not modify it.
 	sessions []core.Session
+	byID     map[string]core.Session
 
 	// limits are the account's rate-limit windows from the store, and
 	// limitsAt when they were reported; empty when the store has none.
@@ -110,6 +112,32 @@ func (e *env) homePath(p string) string {
 	return p
 }
 
+// setSessions replaces the session snapshot and its ID lookup index.
+func (e *env) setSessions(ss []core.Session) {
+	e.sessions = ss
+	e.byID = make(map[string]core.Session, len(ss))
+	for _, s := range ss {
+		e.byID[s.ID] = s
+	}
+}
+
+// session returns a session from the current snapshot by ID.
+func (e *env) session(id string) (core.Session, bool) {
+	if id == "" {
+		return core.Session{}, false
+	}
+	if e.byID != nil {
+		s, ok := e.byID[id]
+		return s, ok
+	}
+	for _, s := range e.sessions {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return core.Session{}, false
+}
+
 // Messages shared between the root and the views.
 type (
 	// sessionsMsg tells views that env.sessions was replaced.
@@ -118,9 +146,6 @@ type (
 	entriesChangedMsg struct{ id string }
 	// themeMsg tells views that env.st was replaced.
 	themeMsg struct{}
-	// resizedMsg follows SetSize, so a view can start work its new size
-	// needs, which SetSize cannot return.
-	resizedMsg struct{}
 	// readyMsg says the store's start-up scan is complete.
 	readyMsg struct{}
 	// openMsg asks a view to show one session (sent to the transcript).

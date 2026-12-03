@@ -54,9 +54,10 @@ func (v *usageView) Init() tea.Cmd {
 	return nil
 }
 
-func (v *usageView) SetSize(w, h int) {
+func (v *usageView) SetSize(w, h int) tea.Cmd {
 	v.w, v.h = w, h
 	v.ensureVisible()
+	return nil
 }
 
 func (v *usageView) Capturing() bool { return false }
@@ -517,13 +518,7 @@ func (v *usageView) modelTable(n int) []string {
 
 func (v *usageView) shareBar(pct float64, w int) string {
 	st := v.env.st
-	bar := w - 5
-	filled := int(pct/100*float64(bar) + 0.5)
-	if filled == 0 && pct > 0 {
-		filled = 1
-	}
-	return st.accent.Render(strings.Repeat("━", filled)) + st.faint.Render(strings.Repeat("─", bar-filled)) +
-		st.muted.Render(fitRight(fmt.Sprintf("%.0f%%", pct), 5))
+	return progressBar(st.accent, st.faint, pct, w-5) + st.muted.Render(fitRight(fmt.Sprintf("%.0f%%", pct), 5))
 }
 
 // Session table.

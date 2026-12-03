@@ -1,6 +1,7 @@
 package index
 
 import (
+	"os"
 	"slices"
 	"sync"
 
@@ -19,10 +20,11 @@ type convCache struct {
 
 // conv is one session's conversation, read as far as its tailer got.
 type conv struct {
-	mu   sync.Mutex
-	path string
-	tail *claude.Tailer
-	c    claude.Conversation
+	mu    sync.Mutex
+	path  string
+	stamp fileStamp
+	tail  *claude.Tailer
+	c     claude.Conversation
 }
 
 func newConvCache(n int) *convCache {
@@ -35,9 +37,21 @@ func (cc *convCache) entries(id, path string, limit int) ([]core.Entry, error) {
 	cv := cc.get(id, path)
 	cv.mu.Lock()
 	defer cv.mu.Unlock()
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	st := stampOf(fi)
+	if st == cv.stamp {
+		return cv.c.Entries(limit), nil
+	}
+	if st.Size == cv.stamp.Size && cv.stamp != (fileStamp{}) {
+		cv.tail.Restart(&cv.c)
+	}
 	if _, err := cv.tail.Read(&cv.c); err != nil {
 		return nil, err
 	}
+	cv.stamp = st
 	return cv.c.Entries(limit), nil
 }
 

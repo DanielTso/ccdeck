@@ -237,41 +237,46 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	}
 }
 
-// A run killed at any step of a write leaves the previous file whole, and
-// readers skip what it left behind.
+// Leftover temporary files (empty, partial, or complete) never disturb
+// the existing state file, and a later Write replaces it atomically.
 func TestInterruptedWriteKeepsOldFile(t *testing.T) {
-	for _, at := range []stage{stageCreated, stagePartial, stageWritten, stageClosed} {
-		dir := t.TempDir()
-		old := report(t)
-		if err := Write(dir, old); err != nil {
-			t.Fatal(err)
-		}
-		next := old
-		next.Meter.At = now.Add(time.Minute)
-		next.Meter.CostUSD = 9.99
-		next.Limits = nil
-		if err := write(dir, next, func(s stage) bool { return s == at }); !errors.Is(err, errStopped) {
-			t.Fatalf("stage %d: write = %v", at, err)
-		}
-		got, err := Read(filepath.Join(dir, id+".json"))
-		if err != nil || !reflect.DeepEqual(got, old) {
-			t.Errorf("stage %d: Read = %+v, %v; want the old report", at, got, err)
-		}
-		all, err := ReadDir(dir)
-		if err != nil || len(all) != 1 || !reflect.DeepEqual(all[0], old) {
-			t.Errorf("stage %d: ReadDir = %+v, %v; want the old report alone", at, all, err)
-		}
-		ents, _ := os.ReadDir(dir)
-		if len(ents) != 2 {
-			t.Errorf("stage %d: want the state file and one temporary file, have %d entries", at, len(ents))
-		}
-		// The next run completes and replaces the file in one step.
-		if err := Write(dir, next); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := Read(filepath.Join(dir, id+".json")); err != nil || !reflect.DeepEqual(got, next) {
-			t.Errorf("stage %d: after a complete write Read = %+v, %v", at, got, err)
-		}
+	old := report(t)
+	next := old
+	next.Meter.At = now.Add(time.Minute)
+	next.Meter.CostUSD = 9.99
+	next.Limits = nil
+	full, err := encode(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, partial := range map[string][]byte{
+		"empty":   nil,
+		"partial": full[:len(full)/2],
+		"full":    full,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := Write(dir, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, tempPrefix+id+"-123"), partial, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := Read(filepath.Join(dir, id+".json"))
+			if err != nil || !reflect.DeepEqual(got, old) {
+				t.Errorf("Read = %+v, %v; want the old report", got, err)
+			}
+			all, err := ReadDir(dir)
+			if err != nil || len(all) != 1 || !reflect.DeepEqual(all[0], old) {
+				t.Errorf("ReadDir = %+v, %v; want the old report alone", all, err)
+			}
+			if err := Write(dir, next); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := Read(filepath.Join(dir, id+".json")); err != nil || !reflect.DeepEqual(got, next) {
+				t.Errorf("after Write Read = %+v, %v", got, err)
+			}
+		})
 	}
 }
 

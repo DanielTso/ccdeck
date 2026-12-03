@@ -5,10 +5,8 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -67,12 +65,13 @@ func (s *Store) scan() {
 	s.order(files)
 
 	var stats Stats
+	allResumed := true
 	for t := range s.loadAll(files, cache) {
 		if t.main == nil {
 			continue // vanished since it was listed
 		}
 		s.tracked[t.id] = t
-		s.publish(t, false)
+		s.publish(t, false, false)
 		for _, f := range t.files() {
 			st := f.acc.State()
 			stats.Files++
@@ -80,17 +79,23 @@ func (s *Store) scan() {
 			stats.Skipped += st.Skipped
 			if f.resumed {
 				stats.Resumed++
+			} else {
+				allResumed = false
+			}
+			if cf, ok := cache[f.path]; !ok || cf.State.Offset != st.Offset || cf.Stamp != f.stamp {
+				allResumed = false
 			}
 		}
 	}
 	for id := range s.regs {
 		if _, ok := s.tracked[id]; !ok {
-			t := &tracked{id: id, subs: map[string]*subagent{}}
-			s.tracked[id] = t
-			s.publish(t, false)
+			s.reconcile(id, "", false)
 		}
 	}
-	s.dirty = true
+	s.publishLimits()
+	if !allResumed || len(cache) != stats.Files {
+		s.dirty = true
+	}
 
 	s.mu.Lock()
 	stats.Sessions = len(s.sums)
@@ -213,14 +218,7 @@ func (s *Store) pollLive() {
 // changed, every transcript is read again from the start, because usage is
 // filed by tier as it is read.
 func (s *Store) sweep() {
-	if s.loadPrices() {
-		for _, t := range s.tracked {
-			for _, f := range t.files() {
-				f.refile(s.thresholds)
-			}
-		}
-		s.dirty = true
-	}
+	_ = s.loadPrices()
 	s.loadCatalog()
 	s.refreshLive()
 	s.refreshMeters()
@@ -246,21 +244,30 @@ func (s *Store) sweep() {
 }
 
 // refresh brings one session up to date and republishes it. path is its
-// main transcript, or empty when not known. A session with neither a
-// transcript nor a live process is dropped.
+// main transcript, or empty when not known.
 func (s *Store) refresh(id, path string) {
+	s.reconcile(id, path, true)
+}
+
+func (s *Store) reconcile(id, path string, syncLimits bool) {
 	t, ok := s.tracked[id]
 	if !ok {
-		if path == "" {
+		if path == "" && !s.live(id) {
 			return
 		}
-		t = load(s.ctx, id, path, nil, s.thresholds, s.log)
+		if path != "" {
+			t = load(s.ctx, id, path, nil, s.thresholds, s.log)
+		} else {
+			t = &tracked{id: id, subs: map[string]*subagent{}}
+		}
 		if t.main == nil && !s.live(id) {
 			return
 		}
 		s.tracked[id] = t
-		s.dirty = true
-		s.publish(t, false)
+		if t.main != nil {
+			s.dirty = true
+		}
+		s.publish(t, t.main != nil, syncLimits)
 		return
 	}
 	if t.path == "" && path != "" {
@@ -273,13 +280,15 @@ func (s *Store) refresh(id, path string) {
 			t.main, grew = f, true
 		}
 	} else if t.main != nil {
-		c, err := t.main.update(s.ctx)
+		nf, c, err := syncFile(s.ctx, t.main, s.thresholds)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			t.main, t.subs = nil, map[string]*subagent{}
 		case s.ctx.Err() != nil:
 		case err != nil:
 			s.log.Warn("index: read transcript", "path", t.path, "err", err)
+		default:
+			t.main = nf
 		}
 		grew = c
 	}
@@ -293,7 +302,7 @@ func (s *Store) refresh(id, path string) {
 		s.unpublish(id)
 		return
 	}
-	s.publish(t, grew)
+	s.publish(t, grew, syncLimits)
 }
 
 // live reports whether a live process owns session id.
@@ -324,7 +333,7 @@ func (s *Store) beingRewritten(r claude.Registration) bool {
 			return false // the process moved on to another session
 		}
 	}
-	name := filepath.Join(s.paths.SessionsDir(), strconv.Itoa(r.Live.PID)+".json")
+	name := s.paths.SessionRegistrationFile(r.Live.PID)
 	if _, err := os.Stat(name); err != nil {
 		return false
 	}
@@ -354,25 +363,14 @@ func (s *Store) refreshLive() {
 		if wasLive == isLive && reflect.DeepEqual(was, now) {
 			continue
 		}
-		t, ok := s.tracked[id]
-		switch {
-		case ok && t.main == nil && !isLive:
-			delete(s.tracked, id)
-			s.unpublish(id)
-		case ok:
-			s.publish(t, false)
-		case isLive:
-			t = &tracked{id: id, subs: map[string]*subagent{}}
-			s.tracked[id] = t
-			s.publish(t, false)
-		}
+		s.reconcile(id, "", true)
 	}
 }
 
 // publish rebuilds t's summary and, when it differs from the published
 // one, publishes it and notifies subscribers. entries says the main
 // transcript grew, which subscribers hear about as EntriesChanged.
-func (s *Store) publish(t *tracked, entries bool) {
+func (s *Store) publish(t *tracked, entries, syncLimits bool) {
 	sum := s.summarize(t, time.Now())
 	s.mu.Lock()
 	old, ok := s.sums[t.id]
@@ -385,8 +383,10 @@ func (s *Store) publish(t *tracked, entries bool) {
 	if changed {
 		s.subs.notify(core.Event{Kind: core.SessionsChanged, SessionID: t.id})
 	}
-	if _, has := s.meters[t.id]; !ok && has {
-		s.publishLimits() // a report of this store's sessions now
+	if syncLimits {
+		if _, has := s.meters[t.id]; !ok && has {
+			s.publishLimits() // a report of this store's sessions now
+		}
 	}
 	if entries {
 		s.subs.notify(core.Event{Kind: core.EntriesChanged, SessionID: t.id})
@@ -430,6 +430,9 @@ func (s *Store) loadPrices() (thresholdsChanged bool) {
 		s.log.Warn("index: read prices", "err", err)
 		if s.thresholds == nil {
 			s.thresholds = claude.Thresholds{}
+		}
+		if s.prices != nil {
+			return false
 		}
 	}
 	merged := claude.Prices{}

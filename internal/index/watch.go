@@ -100,6 +100,10 @@ func (s *Store) onEvent(ev fsnotify.Event) bool {
 	projects, sessions := s.paths.ProjectsDir(), s.paths.SessionsDir()
 	switch dir := filepath.Dir(name); {
 	case s.meterDir != "" && (dir == s.meterDir || name == s.meterDir):
+		base := filepath.Base(name)
+		if name != s.meterDir && (strings.HasPrefix(base, ".") || !strings.HasSuffix(base, ".json")) {
+			return false
+		}
 		s.mark(func(p *pending) { p.meter = true })
 		return true
 	case name == projects:
@@ -132,39 +136,21 @@ func (s *Store) onEvent(ev fsnotify.Event) bool {
 			}
 		}
 	}
-	id, main, ok := s.sessionFile(name)
+	tf, ok := s.paths.TranscriptFor(name)
 	if !ok {
 		return false
 	}
-	s.mark(func(p *pending) { p.sessions[id] = main })
+	s.mark(func(p *pending) { p.sessions[tf.SessionID] = tf.Path })
 	return true
 }
 
 // queueProject queues every transcript in a new project directory.
 func (s *Store) queueProject(dir string) {
-	ents, err := os.ReadDir(dir)
+	ts, err := s.paths.TranscriptsInDir(dir)
 	if err != nil {
 		return
 	}
-	for _, e := range ents {
-		if id, ok := strings.CutSuffix(e.Name(), ".jsonl"); ok && e.Type().IsRegular() {
-			path := filepath.Join(dir, e.Name())
-			s.mark(func(p *pending) { p.sessions[id] = path })
-		}
+	for _, tf := range ts {
+		s.mark(func(p *pending) { p.sessions[tf.SessionID] = tf.Path })
 	}
-}
-
-// sessionFile maps a path under projects/ to its session and the session's
-// main transcript.
-func (s *Store) sessionFile(name string) (id, main string, ok bool) {
-	id, ok = s.paths.SessionOf(name)
-	if !ok {
-		return "", "", false
-	}
-	rel, err := filepath.Rel(s.paths.ProjectsDir(), name)
-	if err != nil {
-		return "", "", false
-	}
-	slug, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
-	return id, filepath.Join(s.paths.ProjectsDir(), slug, id+".jsonl"), true
 }

@@ -81,7 +81,7 @@ func (s *Store) refreshMeters() {
 	slices.Sort(changed)
 	for _, id := range changed {
 		if t, ok := s.tracked[id]; ok {
-			s.publish(t, false)
+			s.publish(t, false, false)
 		}
 	}
 }

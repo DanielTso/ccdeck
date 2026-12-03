@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -37,16 +38,21 @@ type liveView struct {
 	focusID  string   // the focused session, which focus follows
 	zoom     bool
 
-	entries map[string][]core.Entry
-	loadErr map[string]error
-	seq     map[string]int // latest load asked per session, to drop stale results
+	panes   map[string]*livePane
 	nextSeq int
-	dirty   map[string]bool // entries changed while hidden
+}
 
-	// A pane scrolled up holds still: its newest entries wait in held
-	// until it is back at the bottom.
-	back map[string]int // lines scrolled up from the bottom
-	held map[string][]core.Entry
+// livePane holds the conversation state for one assigned pane.
+// A pane scrolled up holds still: its newest entries wait in held until
+// it is back at the bottom.
+type livePane struct {
+	entries []core.Entry
+	held    []core.Entry
+	loadErr error
+	seq     int // latest load asked, to drop stale results
+	loaded  bool
+	dirty   bool // entries changed while hidden
+	back    int  // lines scrolled up from the bottom
 }
 
 type liveEntriesMsg struct {
@@ -66,15 +72,19 @@ const (
 
 func newLiveView(e *env) *liveView {
 	return &liveView{
-		env:     e,
-		want:    e.layout.LivePanes,
-		entries: map[string][]core.Entry{},
-		loadErr: map[string]error{},
-		seq:     map[string]int{},
-		dirty:   map[string]bool{},
-		back:    map[string]int{},
-		held:    map[string][]core.Entry{},
+		env:   e,
+		want:  e.layout.LivePanes,
+		panes: map[string]*livePane{},
 	}
+}
+
+func (v *liveView) paneState(id string) *livePane {
+	p := v.panes[id]
+	if p == nil {
+		p = &livePane{}
+		v.panes[id] = p
+	}
+	return p
 }
 
 func (v *liveView) Init() tea.Cmd {
@@ -82,9 +92,10 @@ func (v *liveView) Init() tea.Cmd {
 	return nil
 }
 
-func (v *liveView) SetSize(w, h int) {
+func (v *liveView) SetSize(w, h int) tea.Cmd {
 	v.w, v.h = w, h
 	v.assign()
+	return v.loadMissing()
 }
 
 func (v *liveView) Capturing() bool { return false }
@@ -96,7 +107,7 @@ func (v *liveView) Show(visible bool) tea.Cmd {
 	}
 	var cmds []tea.Cmd
 	for _, id := range v.slots {
-		if v.dirty[id] {
+		if p := v.panes[id]; p != nil && p.dirty {
 			cmds = append(cmds, v.load(id))
 		}
 	}
@@ -119,46 +130,36 @@ func (v *liveView) Hints() []key.Binding {
 // Selected is the session in the focused pane.
 func (v *liveView) Selected() (core.Session, bool) {
 	if v.focus < len(v.slots) {
-		return v.session(v.slots[v.focus])
-	}
-	return core.Session{}, false
-}
-
-func (v *liveView) session(id string) (core.Session, bool) {
-	if id == "" {
-		return core.Session{}, false
-	}
-	for _, s := range v.env.sessions {
-		if s.ID == id {
-			return s, true
-		}
+		return v.env.session(v.slots[v.focus])
 	}
 	return core.Session{}, false
 }
 
 func (v *liveView) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
-	case sessionsMsg, resizedMsg:
+	case sessionsMsg:
 		return v.reassign()
 	case entriesChangedMsg:
 		if !slices.Contains(v.slots, msg.id) {
 			return nil
 		}
 		if !v.visible {
-			v.dirty[msg.id] = true
+			v.paneState(msg.id).dirty = true
 			return nil
 		}
 		return v.load(msg.id)
 	case liveEntriesMsg:
-		if msg.seq != v.seq[msg.id] {
+		p := v.panes[msg.id]
+		if p == nil || msg.seq != p.seq {
 			return nil
 		}
-		v.loadErr[msg.id] = msg.err
+		p.loadErr = msg.err
 		if msg.err == nil {
-			if v.back[msg.id] > 0 {
-				v.held[msg.id] = msg.entries
+			p.loaded = true
+			if p.back > 0 {
+				p.held = msg.entries
 			} else {
-				v.entries[msg.id] = msg.entries
+				p.entries = msg.entries
 			}
 		}
 	case tea.KeyPressMsg:
@@ -254,26 +255,26 @@ func (v *liveView) scroll(i, d int) {
 		return
 	}
 	id := v.slots[i]
+	p := v.paneState(id)
 	bodyH := v.paneBodyH(i)
-	b := max(v.back[id]+d, 0)
+	b := max(p.back+d, 0)
 	if b > 0 {
 		b = min(b, liveTail*20) // more than any tail holds; the line below clamps exactly
-		lines := convoTail(v.env.st, v.entries[id], nil, v.paneTextW(i), bodyH+b)
+		lines := convoTail(v.env.st, p.entries, nil, v.paneTextW(i), bodyH+b)
 		b = min(b, max(len(lines)-bodyH, 0))
 	}
-	v.back[id] = b
-	if b == 0 {
-		if e, ok := v.held[id]; ok {
-			v.entries[id] = e
-			delete(v.held, id)
-		}
+	p.back = b
+	if b == 0 && p.held != nil {
+		p.entries = p.held
+		p.held = nil
 	}
 }
 
 func (v *liveView) load(id string) tea.Cmd {
 	v.nextSeq++
-	v.seq[id] = v.nextSeq
-	delete(v.dirty, id)
+	p := v.paneState(id)
+	p.seq = v.nextSeq
+	p.dirty = false
 	store, seq := v.env.store, v.nextSeq
 	return func() tea.Msg {
 		e, err := store.Entries(id, liveTail)
@@ -402,9 +403,8 @@ func (v *liveView) loadMissing() tea.Cmd {
 	}
 	var cmds []tea.Cmd
 	for _, id := range v.slots {
-		_, have := v.entries[id]
-		_, asked := v.seq[id]
-		if id != "" && !have && !asked {
+		p := v.panes[id]
+		if id != "" && (p == nil || (!p.loaded && p.seq == 0)) {
 			cmds = append(cmds, v.load(id))
 		}
 	}
@@ -434,30 +434,9 @@ func (v *liveView) liveExcept(ids []string) []core.Session {
 }
 
 func (v *liveView) forgetUnassigned() {
-	for _, m := range []map[string][]core.Entry{v.entries, v.held} {
-		for id := range m {
-			if !slices.Contains(v.slots, id) {
-				delete(m, id)
-			}
-		}
-	}
-	for _, m := range []map[string]int{v.back, v.seq} {
-		for id := range m {
-			if !slices.Contains(v.slots, id) {
-				delete(m, id)
-			}
-		}
-	}
-	for id := range v.loadErr {
-		if !slices.Contains(v.slots, id) {
-			delete(v.loadErr, id)
-		}
-	}
-	for id := range v.dirty {
-		if !slices.Contains(v.slots, id) {
-			delete(v.dirty, id)
-		}
-	}
+	maps.DeleteFunc(v.panes, func(id string, _ *livePane) bool {
+		return !slices.Contains(v.assigned, id)
+	})
 }
 
 // Layout.
@@ -543,7 +522,7 @@ func (v *liveView) paneBodyH(i int) int {
 	if i >= len(rs) {
 		return 1
 	}
-	s, _ := v.session(v.slots[i])
+	s, _ := v.env.session(v.slots[i])
 	return max(rs[i].h-2-len(v.paneHead(s, rs[i].w-4)), 1)
 }
 
@@ -604,7 +583,8 @@ var (
 // pane renders pane i in exactly h lines of w cells.
 func (v *liveView) pane(i, w, h int) []string {
 	st := v.env.st
-	s, ok := v.session(v.slots[i])
+	s, ok := v.env.session(v.slots[i])
+	p := v.panes[s.ID]
 	focused := i == v.focus
 	b, bs := borderRound, st.faint
 	switch {
@@ -625,8 +605,8 @@ func (v *liveView) pane(i, w, h int) []string {
 	}
 	var bottom string
 	if ok {
-		if n := v.back[s.ID]; n > 0 {
-			bottom = st.accent.Render(" ↑" + itoa(n) + " paused · " + keyLabel(v.env.keys.Bottom, 1) + " to follow ")
+		if p != nil && p.back > 0 {
+			bottom = st.accent.Render(" ↑" + itoa(p.back) + " paused · " + keyLabel(v.env.keys.Bottom, 1) + " to follow ")
 		} else if s.Live != nil && s.Live.Name != "" {
 			bottom = st.muted.Render(" " + s.Live.Name + " ")
 		}
@@ -638,8 +618,15 @@ func (v *liveView) pane(i, w, h int) []string {
 	} else {
 		head := v.paneHead(s, iw-2)
 		n := max(ih-len(head), 0)
-		convo := convoTail(st, v.entries[s.ID], v.loadErr[s.ID], iw-2, n+v.back[s.ID])
-		if _, loaded := v.entries[s.ID]; !loaded && v.loadErr[s.ID] == nil {
+		var entries []core.Entry
+		var loadErr error
+		var back int
+		var loaded bool
+		if p != nil {
+			entries, loadErr, back, loaded = p.entries, p.loadErr, p.back, p.loaded
+		}
+		convo := convoTail(st, entries, loadErr, iw-2, n+back)
+		if !loaded && loadErr == nil {
 			convo = []string{st.muted.Render("Loading…")}
 		}
 		if len(convo) > n {

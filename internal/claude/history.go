@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/DanielTso/ccdeck/internal/core"
 )
@@ -22,18 +21,11 @@ func ReadHistory(path string) ([]core.PromptHit, error) {
 }
 
 func readHistory(path string, maxBytes int64) ([]core.PromptHit, error) {
-	f, err := os.Open(path)
+	f, err := openRegularBounded(path, maxBytes)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }() // read-only: nothing to flush
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("read %s: not a regular file", path)
-	}
 
 	var hits []core.PromptHit
 	var readBytes int64
@@ -42,7 +34,7 @@ func readHistory(path string, maxBytes int64) ([]core.PromptHit, error) {
 		line, err := r.ReadBytes('\n')
 		readBytes += int64(len(line))
 		if readBytes > maxBytes {
-			return hits, fmt.Errorf("read %s: larger than %d bytes", path, maxBytes)
+			return nil, fmt.Errorf("read %s: larger than %d bytes", path, maxBytes)
 		}
 		if len(bytes.TrimSpace(line)) > 0 && (err == nil || errors.Is(err, io.EOF)) {
 			var h struct {
@@ -62,7 +54,7 @@ func readHistory(path string, maxBytes int64) ([]core.PromptHit, error) {
 			return hits, nil
 		}
 		if err != nil {
-			return hits, fmt.Errorf("read %s: %w", path, err)
+			return nil, fmt.Errorf("read %s: %w", path, err)
 		}
 	}
 }

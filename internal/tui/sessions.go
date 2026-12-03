@@ -77,6 +77,7 @@ type sessionsView struct {
 	entries  map[string][]core.Entry
 	loadErr  map[string]error // why a session's entries could not be read
 	cacheLRU []string         // entries keys, least recently used first
+	reqSeq   map[string]int   // latest loadEntries seq per session
 	loadSeq  int
 }
 
@@ -84,6 +85,7 @@ type (
 	previewDueMsg struct{ seq int }
 	entriesMsg    struct {
 		id      string
+		seq     int
 		entries []core.Entry
 		err     error
 	}
@@ -100,6 +102,7 @@ func newSessionsView(e *env) *sessionsView {
 		cursor:  -1,
 		entries: map[string][]core.Entry{},
 		loadErr: map[string]error{},
+		reqSeq:  map[string]int{},
 		filter:  newTextInput(),
 		search:  newTextInput(),
 	}
@@ -119,12 +122,13 @@ func (v *sessionsView) styleInputs() {
 
 func (v *sessionsView) Init() tea.Cmd { return v.rebuild() }
 
-func (v *sessionsView) SetSize(w, h int) {
+func (v *sessionsView) SetSize(w, h int) tea.Cmd {
 	v.w, v.h = w, h
 	lay := v.layout()
 	v.filter.SetWidth(max(1, lay.listW-20))
 	v.search.SetWidth(max(1, lay.listW-24))
 	v.ensureVisible()
+	return nil
 }
 
 func (v *sessionsView) Capturing() bool { return v.filtering || v.searching }
@@ -149,21 +153,12 @@ func (v *sessionsView) Hints() []key.Binding {
 func (v *sessionsView) Selected() (core.Session, bool) {
 	if v.searching {
 		if v.hit < len(v.hits) {
-			return v.lookup(v.hits[v.hit].SessionID)
+			return v.env.session(v.hits[v.hit].SessionID)
 		}
 		return core.Session{}, false
 	}
 	if v.cursor >= 0 && v.cursor < len(v.rows) && v.rows[v.cursor].s != nil {
 		return *v.rows[v.cursor].s, true
-	}
-	return core.Session{}, false
-}
-
-func (v *sessionsView) lookup(id string) (core.Session, bool) {
-	for _, s := range v.env.sessions {
-		if s.ID == id {
-			return s, true
-		}
 	}
 	return core.Session{}, false
 }
@@ -200,6 +195,7 @@ func (v *sessionsView) Update(msg tea.Msg) tea.Cmd {
 		v.styleInputs()
 	case entriesChangedMsg:
 		if msg.id == v.previewID() {
+			v.loadSeq++
 			return v.loadEntries(msg.id)
 		}
 		v.forget(msg.id)
@@ -210,11 +206,16 @@ func (v *sessionsView) Update(msg tea.Msg) tea.Cmd {
 			}
 		}
 	case entriesMsg:
+		if msg.seq != 0 && msg.seq < v.reqSeq[msg.id] {
+			return nil
+		}
 		if msg.err != nil {
 			v.loadErr[msg.id] = msg.err
-		} else {
-			delete(v.loadErr, msg.id)
+			delete(v.entries, msg.id)
+			v.cacheLRU = slices.DeleteFunc(v.cacheLRU, func(s string) bool { return s == msg.id })
+			return nil
 		}
+		delete(v.loadErr, msg.id)
 		v.remember(msg.id, msg.entries)
 	case searchMsg:
 		if msg.seq == v.searchSeq {
@@ -359,7 +360,7 @@ func (v *sessionsView) closeSearch() {
 // jumpTo selects a session, widening the scope and dropping the filter if
 // they hide it.
 func (v *sessionsView) jumpTo(id string) tea.Cmd {
-	if _, ok := v.lookup(id); !ok {
+	if _, ok := v.env.session(id); !ok {
 		return status("That session is no longer in the list")
 	}
 	v.selID, v.picked = id, true
@@ -642,9 +643,11 @@ func (v *sessionsView) previewChanged() tea.Cmd {
 
 func (v *sessionsView) loadEntries(id string) tea.Cmd {
 	store := v.env.store
+	seq := v.loadSeq
+	v.reqSeq[id] = seq
 	return func() tea.Msg {
 		e, err := store.Entries(id, tailEntries)
-		return entriesMsg{id: id, entries: e, err: err}
+		return entriesMsg{id: id, seq: seq, entries: e, err: err}
 	}
 }
 

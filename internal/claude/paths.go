@@ -3,9 +3,11 @@ package claude
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -66,6 +68,31 @@ type TranscriptFile struct {
 	Path      string
 }
 
+// SessionRegistrationFile returns the live registry file path for pid.
+func (p Paths) SessionRegistrationFile(pid int) string {
+	return filepath.Join(p.SessionsDir(), strconv.Itoa(pid)+".json")
+}
+
+// TranscriptsInDir lists the main session transcripts directly inside one
+// project directory.
+func (p Paths) TranscriptsInDir(dir string) ([]TranscriptFile, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []TranscriptFile
+	for _, e := range ents {
+		name := e.Name()
+		if e.Type().IsRegular() && strings.HasSuffix(name, ".jsonl") && len(name) > len(".jsonl") {
+			out = append(out, TranscriptFile{
+				SessionID: strings.TrimSuffix(name, ".jsonl"),
+				Path:      filepath.Join(dir, name),
+			})
+		}
+	}
+	return out, nil
+}
+
 // Transcripts lists every session transcript, projects/<slug>/<id>.jsonl.
 // A missing projects directory means no transcripts.
 func (p Paths) Transcripts() ([]TranscriptFile, error) {
@@ -81,22 +108,39 @@ func (p Paths) Transcripts() ([]TranscriptFile, error) {
 		if !proj.IsDir() {
 			continue
 		}
-		dir := filepath.Join(p.ProjectsDir(), proj.Name())
-		ents, err := os.ReadDir(dir)
+		ts, err := p.TranscriptsInDir(filepath.Join(p.ProjectsDir(), proj.Name()))
 		if err != nil {
 			continue // vanished or unreadable: skip the project
 		}
-		for _, e := range ents {
-			name := e.Name()
-			if e.Type().IsRegular() && strings.HasSuffix(name, ".jsonl") && len(name) > len(".jsonl") {
-				out = append(out, TranscriptFile{
-					SessionID: strings.TrimSuffix(name, ".jsonl"),
-					Path:      filepath.Join(dir, name),
-				})
-			}
-		}
+		out = append(out, ts...)
 	}
 	return out, nil
+}
+
+// TranscriptFor maps a path under ProjectsDir to its session ID and main
+// transcript path.
+func (p Paths) TranscriptFor(path string) (TranscriptFile, bool) {
+	rel, err := filepath.Rel(p.ProjectsDir(), path)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return TranscriptFile{}, false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	var id string
+	switch {
+	case len(parts) == 2 && strings.HasSuffix(parts[1], ".jsonl"):
+		id = strings.TrimSuffix(parts[1], ".jsonl")
+	case len(parts) == 2 && filepath.Ext(parts[1]) == "":
+		id = parts[1] // a session id has no extension; a file name usually does
+	case len(parts) > 2:
+		id = parts[1]
+	}
+	if id == "" {
+		return TranscriptFile{}, false
+	}
+	return TranscriptFile{
+		SessionID: id,
+		Path:      filepath.Join(p.ProjectsDir(), parts[0], id+".jsonl"),
+	}, true
 }
 
 // SessionOf maps a path under ProjectsDir to the session it belongs to: a
@@ -107,20 +151,8 @@ func (p Paths) Transcripts() ([]TranscriptFile, error) {
 // ok is false for any other path, such as a file in the project directory
 // that is not a transcript.
 func (p Paths) SessionOf(path string) (id string, ok bool) {
-	rel, err := filepath.Rel(p.ProjectsDir(), path)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return "", false
-	}
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	switch {
-	case len(parts) == 2 && strings.HasSuffix(parts[1], ".jsonl"):
-		id = strings.TrimSuffix(parts[1], ".jsonl")
-	case len(parts) == 2 && filepath.Ext(parts[1]) == "":
-		id = parts[1] // a session id has no extension; a file name usually does
-	case len(parts) > 2:
-		id = parts[1]
-	}
-	return id, id != ""
+	tf, ok := p.TranscriptFor(path)
+	return tf.SessionID, ok
 }
 
 // SubagentFile is one subagent transcript of a session.
@@ -188,4 +220,46 @@ func ReadSubagentMeta(path string) (SubagentMeta, error) {
 		return SubagentMeta{}, fmt.Errorf("decode %s: %w", path, err)
 	}
 	return m, nil
+}
+
+// openRegularBounded opens path for reading after verifying it is a regular
+// file no larger than maxBytes. Callers still wrap the returned file in
+// io.LimitReader when streaming so concurrent appends remain bounded.
+func openRegularBounded(path string, maxBytes int64) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("read %s: not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		_ = f.Close()
+		return nil, fmt.Errorf("read %s: larger than %d bytes", path, maxBytes)
+	}
+	return f, nil
+}
+
+// readFileBounded reads a regular file up to maxBytes, returning an error if
+// it is not a regular file or exceeds maxBytes.
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := openRegularBounded(path, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }() // read-only
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s: larger than %d bytes", path, maxBytes)
+	}
+	return data, nil
 }

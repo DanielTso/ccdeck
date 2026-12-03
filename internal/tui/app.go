@@ -104,10 +104,10 @@ func New(opts Options) (*Model, error) {
 		now:          now,
 		layout:       opts.Layout.withDefaults(),
 		home:         home,
-		sessions:     opts.Store.Sessions(),
 		previewDelay: previewDelay,
 		ready:        opts.Ready == nil,
 	}
+	m.env.setSessions(opts.Store.Sessions())
 	m.env.limits, m.env.limitsAt = opts.Store.Limits()
 	m.ready = opts.Ready
 	m.views = [4]view{
@@ -179,10 +179,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		cmds := make([]tea.Cmd, 0, len(m.views))
 		for _, v := range m.views {
-			v.SetSize(m.width, max(0, m.height-2))
+			cmds = append(cmds, v.SetSize(m.width, max(0, m.height-2)))
 		}
-		return m, m.broadcast(resizedMsg{})
+		return m, tea.Batch(cmds...)
 	case tea.ColorProfileMsg:
 		m.noColor = msg.Profile <= colorprofile.ASCII
 		return m, nil
@@ -197,10 +198,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyPressMsg:
 		return m, m.handleKey(msg)
+	case tea.PasteMsg:
+		if m.help {
+			return m, nil
+		}
+		return m, m.views[m.active].Update(msg)
 	case tea.MouseClickMsg:
+		if m.help || msg.Y < 1 || msg.Y >= m.height-1 {
+			return m, nil
+		}
 		msg.Y--
 		return m, m.views[m.active].Update(msg)
 	case tea.MouseWheelMsg:
+		if m.help || msg.Y < 1 || msg.Y >= m.height-1 {
+			return m, nil
+		}
 		msg.Y--
 		return m, m.views[m.active].Update(msg)
 	case storeEventMsg:
@@ -357,7 +369,7 @@ func (m *Model) storeEvent(ev core.Event) tea.Cmd {
 // refresh replaces the session snapshot and the rate limits, and tells
 // the views.
 func (m *Model) refresh() tea.Cmd {
-	m.env.sessions = m.env.store.Sessions()
+	m.env.setSessions(m.env.store.Sessions())
 	m.env.limits, m.env.limitsAt = m.env.store.Limits()
 	return m.broadcast(sessionsMsg{})
 }
@@ -430,16 +442,21 @@ func (m *Model) header() string {
 	// the badge goes, then the counts. The counts keep the right edge, and
 	// at least a space separates the sides.
 	right := ""
-	for _, try := range []struct{ badge, sep, counts string }{
-		{m.limitBadge(true), "  ", m.counts(false)},
-		{m.limitBadge(true), "  ", m.counts(true)},
-		{m.limitBadge(false), "  ", m.counts(true)},
-		{m.limitBadge(false), " ", m.counts(true)},
-		{"", "", m.counts(true)},
+	for _, spec := range []struct {
+		showBadge, reset, compact bool
+		sep                       string
+	}{
+		{true, true, false, "  "},
+		{true, true, true, "  "},
+		{true, false, true, "  "},
+		{true, false, true, " "},
+		{false, false, true, ""},
 	} {
-		right = try.counts + " "
-		if try.badge != "" {
-			right = try.badge + st.faint.Render(try.sep) + right
+		right = m.counts(spec.compact) + " "
+		if spec.showBadge {
+			if badge := m.limitBadge(spec.reset); badge != "" {
+				right = badge + st.faint.Render(spec.sep) + right
+			}
 		}
 		if width(left)+1+width(right) <= m.width {
 			break

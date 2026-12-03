@@ -70,8 +70,10 @@ func ReadRegistry(dir string, pc ProcessChecker) ([]Registration, error) {
 	return regs, nil
 }
 
+const maxRegistrationBytes = 1 << 20
+
 func readRegistration(path string) (Registration, bool) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, maxRegistrationBytes)
 	if err != nil {
 		return Registration{}, false
 	}

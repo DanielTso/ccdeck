@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/lipgloss/v2"
+
 	"github.com/DanielTso/ccdeck/internal/core"
 )
 
@@ -55,11 +57,11 @@ func limitPercent(l core.RateLimit) string {
 
 // limitStyle styles a window's figure: the error style at or above
 // limitWarn, else the gauge colour for its fill.
-func (st styles) limitStyle(l core.RateLimit) func(...string) string {
+func (st styles) limitStyle(l core.RateLimit) lipgloss.Style {
 	if math.Floor(l.UsedPercent) >= limitWarn {
-		return st.err.Render
+		return st.err
 	}
-	return st.gaugeStyle(l.UsedPercent).Render
+	return st.gaugeStyle(l.UsedPercent)
 }
 
 // limitGlyph is a one-cell gauge of a window's use.
@@ -93,7 +95,7 @@ func (m *Model) limitBadge(withReset bool) string {
 	}
 	st := m.env.st
 	style := st.limitStyle(l)
-	s := st.muted.Render(l.Window+" ") + style(limitGlyph(l.UsedPercent)+" "+limitPercent(l))
+	s := st.muted.Render(l.Window+" ") + style.Render(limitGlyph(l.UsedPercent)+" "+limitPercent(l))
 	if withReset && !l.ResetsAt.IsZero() {
 		s += st.muted.Render(" ↻" + untilReset(m.env.now(), l.ResetsAt))
 	}
@@ -113,13 +115,9 @@ func (v *usageView) limitsLines() []string {
 	bar := min(max(v.w/4, 10), 24)
 	for _, l := range limits {
 		style := st.limitStyle(l)
-		filled := int(math.Round(min(l.UsedPercent, 100) / 100 * float64(bar)))
-		if filled == 0 && l.UsedPercent > 0 {
-			filled = 1
-		}
 		line := " " + st.text.Render(fit(limitName(l), 8)) + " " +
-			style(strings.Repeat("━", filled)) + st.faint.Render(strings.Repeat("─", bar-filled)) +
-			style(fitRight(limitPercent(l), 6))
+			progressBar(style, st.faint, l.UsedPercent, bar) +
+			style.Render(fitRight(limitPercent(l), 6))
 		var detail []string
 		if l.Window == "spend" && l.LimitUSD > 0 {
 			d := fmt.Sprintf("$%.2f of $%.2f", l.UsedUSD, l.LimitUSD)

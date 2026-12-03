@@ -91,6 +91,9 @@ func (s *Store) save() {
 	}
 	for _, t := range s.tracked {
 		for _, f := range t.files() {
+			if !maps.Equal(f.thresholds, s.thresholds) {
+				continue
+			}
 			st := f.acc.State()
 			var fp uint64
 			if f.tail.Offset() == st.Offset {

@@ -89,10 +89,10 @@ func (o Options) validate() error {
 		return errors.New("tui: no launcher")
 	}
 	if r := o.Layout.PreviewRatio; r != 0 && (r < 0.2 || r > 0.8) {
-		return fmt.Errorf("tui: preview ratio %g is outside 0.2 to 0.8", r)
+		return optionErr("layout.preview_ratio", "preview ratio %g is outside 0.2 to 0.8", r)
 	}
 	if n := o.Layout.LivePanes; n < 0 || n > 16 {
-		return fmt.Errorf("tui: live panes %d is outside 1 to 16", n)
+		return optionErr("layout.live_panes", "live panes %d is outside 1 to 16", n)
 	}
 	return nil
 }

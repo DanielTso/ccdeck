@@ -222,23 +222,23 @@ func TestLiveMouseAndHold(t *testing.T) {
 	busy := h.sessionTitled("rate limiter").ID
 	p := slices.Index(lv.slots, busy)
 	h.send(tea.MouseWheelMsg{X: rs[p].x + 5, Y: rs[p].y + 5, Button: tea.MouseWheelUp})
-	if lv.back[busy] == 0 || !strings.Contains(h.view(), "paused") {
+	if lv.paneState(busy).back == 0 || !strings.Contains(h.view(), "paused") {
 		t.Fatal("wheel up did not scroll the pane back")
 	}
-	shown := len(lv.entries[busy])
+	shown := len(lv.paneState(busy).entries)
 	defer func(t0 time.Time) { testNow = t0 }(testNow)
-	for len(lv.held[busy]) == 0 {
+	for len(lv.paneState(busy).held) == 0 {
 		testNow = testNow.Add(time.Second)
 		h.store.Step()
 		h.send(entriesChangedMsg{id: busy})
 	}
-	if len(lv.entries[busy]) != shown {
+	if len(lv.paneState(busy).entries) != shown {
 		t.Fatal("a scrolled-back pane changed under the reader")
 	}
 	for range 20 {
 		h.send(tea.MouseWheelMsg{X: rs[p].x + 5, Y: rs[p].y + 5, Button: tea.MouseWheelDown})
 	}
-	if lv.back[busy] != 0 || len(lv.entries[busy]) <= shown || len(lv.held) != 0 {
+	if lv.paneState(busy).back != 0 || len(lv.paneState(busy).entries) <= shown || len(lv.paneState(busy).held) != 0 {
 		t.Fatal("back at the bottom, the held entries should show")
 	}
 }
@@ -246,35 +246,35 @@ func TestLiveMouseAndHold(t *testing.T) {
 func TestLiveLoadsOnlyWhenShown(t *testing.T) {
 	h := newHarness(t, 120, 35)
 	lv := h.live()
-	if len(lv.entries) != 0 {
+	if len(lv.panes) != 0 {
 		t.Fatal("hidden Live view loaded entries at start")
 	}
 	h.keys("2")
 	for _, id := range lv.slots {
-		if _, ok := lv.entries[id]; id != "" && !ok {
+		if p := lv.panes[id]; id != "" && (p == nil || !p.loaded) {
 			t.Fatalf("pane for %s not loaded when shown", id)
 		}
 	}
 	h.keys("1")
 	id := lv.slots[0]
-	seq := lv.seq[id]
+	seq := lv.paneState(id).seq
 	h.send(entriesChangedMsg{id: id})
-	if lv.seq[id] != seq || !lv.dirty[id] {
+	if lv.paneState(id).seq != seq || !lv.paneState(id).dirty {
 		t.Fatal("hidden Live view should mark changes, not load")
 	}
 	h.keys("2")
-	if lv.seq[id] == seq || lv.dirty[id] {
+	if lv.paneState(id).seq == seq || lv.paneState(id).dirty {
 		t.Fatal("showing Live did not reload the changed pane")
 	}
 	stale := liveEntriesMsg{id: id, seq: seq, entries: nil}
 	h.send(stale)
-	if len(lv.entries[id]) == 0 {
+	if len(lv.paneState(id).entries) == 0 {
 		t.Fatal("a stale load replaced newer entries")
 	}
 }
 
 // TestLiveLoadsAfterResize: panes that come back when the window grows
-// load their conversations, though SetSize cannot return commands.
+// load their conversations directly from SetSize.
 func TestLiveLoadsAfterResize(t *testing.T) {
 	h := newHarness(t, 200, 50)
 	h.keys("2", "+")
@@ -282,7 +282,7 @@ func TestLiveLoadsAfterResize(t *testing.T) {
 	h.send(tea.WindowSizeMsg{Width: 120, Height: 35})
 	lv := h.live()
 	for _, id := range lv.slots {
-		if _, ok := lv.entries[id]; id != "" && !ok {
+		if p := lv.panes[id]; id != "" && (p == nil || !p.loaded) {
 			t.Fatalf("pane for %s still loading after the window grew", id)
 		}
 	}
@@ -349,20 +349,20 @@ func TestLiveScrollKeys(t *testing.T) {
 	lv := h.live()
 	id := lv.slots[lv.focus]
 	h.keys("home")
-	top := lv.back[id]
+	top := lv.paneState(id).back
 	if top == 0 || !strings.Contains(h.view(), "The rate limiter is global right now") {
 		t.Fatalf("home did not scroll to the start of the tail (back %d)", top)
 	}
 	h.keys("k")
-	if lv.back[id] != top {
+	if lv.paneState(id).back != top {
 		t.Fatal("scrolled past the oldest line")
 	}
 	h.keys("j")
-	if lv.back[id] != top-1 {
-		t.Fatalf("j: back %d, want %d", lv.back[id], top-1)
+	if lv.paneState(id).back != top-1 {
+		t.Fatalf("j: back %d, want %d", lv.paneState(id).back, top-1)
 	}
 	h.keys("end")
-	if lv.back[id] != 0 || strings.Contains(h.view(), "paused") {
+	if lv.paneState(id).back != 0 || strings.Contains(h.view(), "paused") {
 		t.Fatal("end did not return to following")
 	}
 }
@@ -405,11 +405,11 @@ func TestLiveWheelFocusesThePane(t *testing.T) {
 	rs := lv.rects()
 	h.send(tea.MouseWheelMsg{X: rs[0].x + 5, Y: rs[0].y + 5, Button: tea.MouseWheelUp})
 	id := lv.slots[0]
-	if lv.focus != 0 || lv.back[id] == 0 {
-		t.Fatalf("focus %d back %d; the scrolled pane should be focused", lv.focus, lv.back[id])
+	if lv.focus != 0 || lv.paneState(id).back == 0 {
+		t.Fatalf("focus %d back %d; the scrolled pane should be focused", lv.focus, lv.paneState(id).back)
 	}
 	h.keys("end")
-	if lv.back[id] != 0 {
+	if lv.paneState(id).back != 0 {
 		t.Error("end did not resume following the scrolled pane")
 	}
 }

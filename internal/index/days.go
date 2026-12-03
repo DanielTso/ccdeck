@@ -96,10 +96,20 @@ func (s *Store) Daily(days int) []core.DayUsage {
 		index[keyOf(date)] = i
 	}
 
+	type snap struct {
+		id   string
+		days dayBuckets
+	}
 	s.mu.Lock()
 	prices := s.prices
-	touched := make([]bool, days)
+	snaps := make([]snap, 0, len(s.sums))
 	for id, p := range s.sums {
+		snaps = append(snaps, snap{id: id, days: p.days})
+	}
+	s.mu.Unlock()
+
+	touched := make([]bool, days)
+	for _, p := range snaps {
 		clear(touched)
 		for bucket, models := range p.days {
 			if bucket == 0 {
@@ -117,11 +127,10 @@ func (s *Store) Daily(days int) []core.DayUsage {
 		for i, ok := range touched {
 			if ok {
 				out[i].Sessions++
-				out[i].SessionIDs = append(out[i].SessionIDs, id)
+				out[i].SessionIDs = append(out[i].SessionIDs, p.id)
 			}
 		}
 	}
-	s.mu.Unlock()
 
 	for i := range out {
 		slices.Sort(out[i].SessionIDs)

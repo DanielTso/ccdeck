@@ -81,10 +81,11 @@ func newTranscriptView(e *env) *transcriptView {
 
 func (t *transcriptView) Init() tea.Cmd { return nil }
 
-func (t *transcriptView) SetSize(w, h int) {
+func (t *transcriptView) SetSize(w, h int) tea.Cmd {
 	t.w, t.h = w, h
 	t.find.SetWidth(max(1, w/2))
 	t.relayout()
+	return nil
 }
 
 func (t *transcriptView) Capturing() bool { return t.finding }
@@ -149,7 +150,7 @@ func (t *transcriptView) Update(msg tea.Msg) tea.Cmd {
 			return t.load()
 		}
 	case sessionsMsg:
-		if s, ok := t.lookup(); ok {
+		if s, ok := t.env.session(t.id); ok {
 			t.sess = s
 		}
 	case themeMsg:
@@ -171,15 +172,6 @@ func (t *transcriptView) Update(msg tea.Msg) tea.Cmd {
 		t.click(msg.Y)
 	}
 	return nil
-}
-
-func (t *transcriptView) lookup() (core.Session, bool) {
-	for _, s := range t.env.sessions {
-		if s.ID == t.id {
-			return s, true
-		}
-	}
-	return core.Session{}, false
 }
 
 // open shows a session. Reopening the session already shown keeps the

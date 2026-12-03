@@ -10,11 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -298,7 +298,7 @@ var priceTiers = []string{"", "+fast", "+long", "+fast+long"}
 func validatePrices(prices map[string]Price) error {
 	for _, model := range sortedKeys(prices) {
 		p := prices[model]
-		if id, _, _ := strings.Cut(model, "+"); id == "" || !slices.Contains(priceTiers, strings.TrimPrefix(model, id)) {
+		if id, _, _ := strings.Cut(model, "+"); strings.TrimSpace(id) == "" || !slices.Contains(priceTiers, strings.TrimPrefix(model, id)) {
 			return fmt.Errorf("key %s: a model id may end in +fast, +long or +fast+long, nothing else", joinKey("prices", model))
 		}
 		for _, f := range []struct {
@@ -368,10 +368,5 @@ func bareKey(s string) bool {
 }
 
 func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return slices.Sorted(maps.Keys(m))
 }

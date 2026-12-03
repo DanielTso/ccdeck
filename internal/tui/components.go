@@ -316,6 +316,17 @@ func (st styles) gaugeStyle(pct float64) lipgloss.Style {
 	}
 }
 
+// progressBar draws a barW-cell progress bar in ━ and ─ for pct in [0, 100],
+// showing at least one filled cell whenever pct > 0.
+func progressBar(fill, track lipgloss.Style, pct float64, barW int) string {
+	p := min(max(pct, 0), 100)
+	filled := int(math.Round(p / 100 * float64(barW)))
+	if filled == 0 && p > 0 {
+		filled = 1
+	}
+	return fill.Render(strings.Repeat("━", filled)) + track.Render(strings.Repeat("─", max(barW-filled, 0)))
+}
+
 // gauge draws how full a session's context window is in exactly w cells:
 // a bar and a percentage. With an unknown window it shows the token count
 // alone, and "—" when there is nothing to show.
@@ -334,13 +345,7 @@ func (st styles) gauge(s core.Session, w int) string {
 	if bar < 2 {
 		return gs.Render(fitRight(label, w))
 	}
-	filled := int(math.Round(pct / 100 * float64(bar)))
-	if filled == 0 && pct > 0 {
-		filled = 1
-	}
-	return gs.Render(strings.Repeat("━", filled)) +
-		st.faint.Render(strings.Repeat("─", bar-filled)) +
-		gs.Render(fitRight(label, 5))
+	return progressBar(gs, st.faint, pct, bar) + gs.Render(fitRight(label, 5))
 }
 
 // gaugeInline is the gauge for running text: a short bar and percentage,
