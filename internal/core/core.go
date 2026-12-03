@@ -127,8 +127,9 @@ type Sample struct {
 // slices or maps they share.
 type Session struct {
 	ID         string `json:"id"`
-	Path       string `json:"path"`       // transcript file
-	ProjectDir string `json:"projectDir"` // directory the session was started in; resume from here
+	Source     string `json:"source,omitempty"` // harness that owns the session: "claude", "agy", or ""
+	Path       string `json:"path"`             // transcript file
+	ProjectDir string `json:"projectDir"`       // directory the session was started in; resume from here
 
 	Title      string `json:"title"`      // best available: custom title, AI title, registry name, first prompt
 	LastPrompt string `json:"lastPrompt"` // most recent human prompt, single line

@@ -257,6 +257,9 @@ func (v *sessionsView) statusLines(s core.Session, w int) []string {
 	} else {
 		state += st.muted.Render(" " + ago(now, s.LastActivity))
 	}
+	if s.Source != "" {
+		state += st.muted.Render(" · " + oneLine(s.Source))
+	}
 	lines := []string{truncate(state, w)}
 	if s.Status() == core.StatusWaiting && s.Live.WaitingFor != "" {
 		lines = append(lines, st.statusStyle(core.StatusWaiting).Render(truncate("  "+oneLine(s.Live.WaitingFor), w)))

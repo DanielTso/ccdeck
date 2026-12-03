@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/spf13/cobra"
 
+	"github.com/DanielTso/ccdeck/internal/agy"
 	"github.com/DanielTso/ccdeck/internal/claude"
 	"github.com/DanielTso/ccdeck/internal/config"
 	"github.com/DanielTso/ccdeck/internal/core"
@@ -30,11 +31,12 @@ func newDoctorCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
 		Short: "Report what ccdeck finds: directories, counts, parse problems, live sessions",
-		Long: `Report what ccdeck finds: the Claude directory and what is in it, how the
-index scan went (files, skipped lines, time), the live sessions, tmux, the
-config file and the terminal's colour support, followed by an example config.
+		Long: `Report what ccdeck finds: the Claude and Antigravity CLI directories and what
+is in them, how the index scans went (files, skipped lines, time), the live
+sessions, tmux, the config file and the terminal's colour support, followed by
+an example config.
 
-Run it first when Claude Code changes a file format.`,
+Run it first when Claude Code or Antigravity CLI changes a file format.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s := settingsOf(cmd)
@@ -45,9 +47,12 @@ Run it first when Claude Code changes a file format.`,
 			w := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(w, "ccdeck %s\n", versionString())
 			if s.demo {
-				_, _ = fmt.Fprintln(w, "\n--demo is ignored here: doctor always inspects the Claude directory.")
+				_, _ = fmt.Fprintln(w, "\n--demo is ignored here: doctor always inspects the Claude and Antigravity CLI directories.")
 			}
 			if err := doctorClaudeDir(cmd.Context(), w, s, cfg.Config); err != nil {
+				return err
+			}
+			if err := doctorAgyDir(cmd.Context(), w, s, cfg.Config); err != nil {
 				return err
 			}
 			doctorEnvironment(cmd.Context(), w, cfg)
@@ -120,14 +125,7 @@ func doctorClaudeDir(ctx context.Context, w io.Writer, s settings, cfg config.Co
 	maps.Copy(prices, indexPrices(cfg.Prices))
 
 	var logs bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.TimeKey {
-				return slog.Attr{}
-			}
-			return a
-		},
-	}))
+	log := doctorLogger(&logs)
 	st, err := index.New(index.Options{ClaudeDir: s.claudeDir, Prices: indexPrices(cfg.Prices), MeterDir: meterDir(), Logger: log})
 	if errors.Is(err, index.ErrClaudeDir) {
 		_, _ = fmt.Fprintln(w, "\nIndex")
@@ -195,6 +193,77 @@ func doctorClaudeDir(ctx context.Context, w io.Writer, s settings, cfg config.Co
 			shortID(sess.ID), sess.Live.PID, orDash(string(sess.Live.Status)), orDash(sess.Model), contextFill(sess), cleanPath(sess.ProjectDir))
 	}
 	doctorMeter(w, sessions, limits, limitsAt)
+	return nil
+}
+
+func doctorLogger(buf *bytes.Buffer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+}
+
+// doctorAgyDir reports on the Antigravity CLI directory and runs the agy store
+// over it once.
+func doctorAgyDir(ctx context.Context, w io.Writer, s settings, cfg config.Config) error {
+	p, err := agy.ResolvePaths(s.agyDir)
+	if err != nil {
+		return err
+	}
+	row := func(k, format string, args ...any) {
+		_, _ = fmt.Fprintf(w, "  %-14s %s\n", k, fmt.Sprintf(format, args...))
+	}
+
+	_, _ = fmt.Fprintf(w, "\nAntigravity CLI directory  %s\n", tildePath(p.Dir))
+	if _, err := os.Stat(p.BrainDir()); errors.Is(err, fs.ErrNotExist) {
+		row("brain", "not found")
+	} else if err != nil {
+		row("brain", "unreadable: %v", err)
+	} else if transcripts, err := p.Transcripts(); err != nil {
+		row("brain", "unreadable: %v", err)
+	} else {
+		row("brain", "%d %s", len(transcripts), plural(len(transcripts), "session transcript", "session transcripts"))
+	}
+
+	var logs bytes.Buffer
+	st, err := agy.New(agy.Options{AgyDir: s.agyDir, Prices: agyPrices(cfg.Prices), Logger: doctorLogger(&logs)})
+	if errors.Is(err, agy.ErrAgyDir) {
+		row("status", "not run: %v", err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := waitReady(ctx, st); err != nil {
+		_ = st.Close()
+		return err
+	}
+	stats := st.Stats()
+	if err := st.Close(); err != nil {
+		return err
+	}
+
+	row("sessions", "%d", stats.Sessions)
+	row("transcripts", "%d files read", stats.Files)
+	row("lines", "%d read, %d malformed and skipped", stats.Lines, stats.Skipped)
+	row("scan time", "%s", stats.ScanTime.Round(time.Millisecond))
+	if stats.Watching {
+		row("watching", "%d directories", stats.Watches)
+	} else {
+		row("watching", "unavailable: polling only")
+	}
+	if logs.Len() == 0 {
+		row("warnings", "none")
+	} else {
+		row("warnings", "")
+		for line := range strings.Lines(logs.String()) {
+			_, _ = fmt.Fprintf(w, "    %s", line)
+		}
+	}
 	return nil
 }
 
@@ -306,6 +375,11 @@ func doctorEnvironment(ctx context.Context, w io.Writer, cfg loadedConfig) {
 		row("claude", "%q not found; set [resume] claude in the config file", cfg.Resume.Claude)
 	} else {
 		row("claude", "%s", path)
+	}
+	if path, err := exec.LookPath(cfg.Resume.Agy); err != nil {
+		row("agy", "%q not found; set [resume] agy in the config file", cfg.Resume.Agy)
+	} else {
+		row("agy", "%s", path)
 	}
 	mode := cfg.Resume.Mode
 	if mode == config.ModeAuto {

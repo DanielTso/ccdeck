@@ -89,6 +89,9 @@ func findSession(sessions []core.Session, prefix string) (core.Session, error) {
 func writeShow(w io.Writer, s core.Session, entries []core.Entry, now time.Time) error {
 	row := func(k, v string) { _, _ = fmt.Fprintf(w, "%-10s %s\n", k, v) }
 	row("session", clean(s.ID))
+	if s.Source != "" {
+		row("source", clean(s.Source))
+	}
 	row("title", clean(s.Title))
 	row("status", status(s))
 	if s.Live != nil {
@@ -119,7 +122,7 @@ func writeShow(w io.Writer, s core.Session, entries []core.Entry, now time.Time)
 	}
 	_, _ = fmt.Fprintln(w)
 	for _, e := range entries {
-		_, _ = fmt.Fprintln(w, entryLine(e))
+		_, _ = fmt.Fprintln(w, entryLine(e, s.Source))
 	}
 	return nil
 }
@@ -132,13 +135,16 @@ func stamp(t time.Time) string {
 }
 
 // entryLine is one conversation entry on one line.
-func entryLine(e core.Entry) string {
+func entryLine(e core.Entry, source string) string {
 	var tag string
 	switch e.Kind {
 	case core.EntryPrompt:
 		tag = "you"
 	case core.EntryText:
 		tag = "claude"
+		if source == "agy" {
+			tag = "agy"
+		}
 	case core.EntryThinking:
 		tag = "thinking"
 	case core.EntryToolUse:

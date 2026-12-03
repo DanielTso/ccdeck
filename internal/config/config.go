@@ -64,6 +64,7 @@ type Layout struct {
 type Resume struct {
 	Mode   string `toml:"mode"`   // one of the Mode constants
 	Claude string `toml:"claude"` // the claude binary: a name looked up on PATH, or a path
+	Agy    string `toml:"agy"`    // the agy binary: a name looked up on PATH, or a path
 }
 
 // Theme is a custom theme: a built-in or custom theme to start from, and
@@ -87,7 +88,7 @@ type Price struct {
 func Default() Config {
 	return Config{
 		Layout: Layout{PreviewRatio: 0.55, LivePanes: 4},
-		Resume: Resume{Mode: ModeAuto, Claude: "claude"},
+		Resume: Resume{Mode: ModeAuto, Claude: "claude", Agy: "agy"},
 		Keys:   map[string][]string{},
 		Themes: map[string]Theme{},
 		Prices: map[string]Price{},
@@ -218,6 +219,9 @@ func validate(c Config) error {
 	}
 	if strings.TrimSpace(c.Resume.Claude) == "" {
 		return errors.New("key resume.claude: must not be empty")
+	}
+	if strings.TrimSpace(c.Resume.Agy) == "" {
+		return errors.New("key resume.agy: must not be empty")
 	}
 	if r := c.Layout.PreviewRatio; !(r >= MinPreviewRatio && r <= MaxPreviewRatio) {
 		return fmt.Errorf("key layout.preview_ratio: %v is outside %v to %v", r, MinPreviewRatio, MaxPreviewRatio)

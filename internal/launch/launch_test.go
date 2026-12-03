@@ -56,6 +56,7 @@ var (
 func newFakeRunner() *fakeRunner {
 	return &fakeRunner{bins: map[string]string{
 		"claude": "/usr/local/bin/claude",
+		"agy":    "/usr/local/bin/agy",
 		"tmux":   "/usr/bin/tmux",
 	}}
 }
@@ -449,6 +450,120 @@ func TestClaudeDirReachesClaude(t *testing.T) {
 		}
 		if got.Cmd.Env != nil {
 			t.Errorf("env = %q, want nil (inherit)", got.Cmd.Env)
+		}
+	})
+}
+
+func TestAgyResume(t *testing.T) {
+	dir := t.TempDir()
+	const agy = "/usr/local/bin/agy"
+	const tmux = "/usr/bin/tmux"
+	sess := core.Session{ID: "agy-123", Source: "agy", ProjectDir: dir}
+
+	t.Run("builds commands across modes", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			mode     Mode
+			env      map[string]string
+			wantArgs []string
+			wantDir  string
+			detached bool
+		}{
+			{"suspend", ModeSuspend, noTmux, []string{agy, "--resume", "agy-123"}, dir, false},
+			{"tmux-window", ModeTmuxWindow, inTmux, []string{tmux, "new-window", "-c", dir, agy, "--resume", "agy-123"}, "", true},
+			{"tmux-split", ModeTmuxSplit, inTmux, []string{tmux, "split-window", "-c", dir, agy, "--resume", "agy-123"}, "", true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				l := New(Options{Mode: tt.mode, Runner: newFakeRunner(), Getenv: env(tt.env)})
+				got, err := l.Resume(sess, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got.Cmd.Args, tt.wantArgs) {
+					t.Errorf("args = %q\nwant   %q", got.Cmd.Args, tt.wantArgs)
+				}
+				if got.Cmd.Dir != tt.wantDir {
+					t.Errorf("dir = %q, want %q", got.Cmd.Dir, tt.wantDir)
+				}
+				if got.Detached != tt.detached {
+					t.Errorf("detached = %v, want %v", got.Detached, tt.detached)
+				}
+			})
+		}
+	})
+
+	t.Run("fork is rejected with ErrUnsupportedFork", func(t *testing.T) {
+		l := New(Options{Mode: ModeSuspend, Runner: newFakeRunner(), Getenv: env(noTmux)})
+		_, err := l.Resume(sess, true)
+		if !errors.Is(err, ErrUnsupportedFork) {
+			t.Fatalf("err = %v, want ErrUnsupportedFork", err)
+		}
+	})
+
+	t.Run("missing agy binary returns ErrAgyNotFound", func(t *testing.T) {
+		r := newFakeRunner()
+		delete(r.bins, "agy")
+		l := New(Options{Mode: ModeSuspend, Runner: r, Getenv: env(noTmux)})
+		_, err := l.Resume(sess, false)
+		if !errors.Is(err, ErrAgyNotFound) {
+			t.Fatalf("err = %v, want ErrAgyNotFound", err)
+		}
+		if !strings.Contains(err.Error(), "[resume] agy") {
+			t.Errorf("err %q does not mention [resume] agy", err)
+		}
+	})
+
+	t.Run("custom agy binary", func(t *testing.T) {
+		r := newFakeRunner()
+		r.bins["my-agy"] = "/opt/agy/bin/my-agy"
+		l := New(Options{Mode: ModeSuspend, Agy: "my-agy", Runner: r, Getenv: env(noTmux)})
+		got, err := l.Resume(sess, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Cmd.Path != "/opt/agy/bin/my-agy" {
+			t.Errorf("path = %q, want /opt/agy/bin/my-agy", got.Cmd.Path)
+		}
+	})
+
+	t.Run("AgyDir sets ANTIGRAVITY_CLI_DIR", func(t *testing.T) {
+		const agyDir = "/srv/alt-agy"
+		environ := func() []string { return []string{"HOME=/home/u", "ANTIGRAVITY_CLI_DIR=/stale"} }
+
+		lSus := New(Options{Mode: ModeSuspend, Runner: newFakeRunner(), Getenv: env(noTmux), AgyDir: agyDir, Environ: environ})
+		gotSus, err := lSus.Resume(sess, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantEnv := []string{"HOME=/home/u", "ANTIGRAVITY_CLI_DIR=/stale", "ANTIGRAVITY_CLI_DIR=" + agyDir}
+		if !reflect.DeepEqual(gotSus.Cmd.Env, wantEnv) {
+			t.Errorf("suspend env = %q, want %q", gotSus.Cmd.Env, wantEnv)
+		}
+
+		for _, mode := range []Mode{ModeTmuxWindow, ModeTmuxSplit} {
+			lTmux := New(Options{Mode: mode, Runner: newFakeRunner(), Getenv: env(inTmux), AgyDir: agyDir, Environ: environ})
+			gotTmux, err := lTmux.Resume(sess, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub := "new-window"
+			if mode == ModeTmuxSplit {
+				sub = "split-window"
+			}
+			wantArgs := []string{tmux, sub, "-c", dir, "-e", "ANTIGRAVITY_CLI_DIR=" + agyDir, agy, "--resume", "agy-123"}
+			if !reflect.DeepEqual(gotTmux.Cmd.Args, wantArgs) {
+				t.Errorf("%s args = %q\nwant %q", mode, gotTmux.Cmd.Args, wantArgs)
+			}
+		}
+
+		lDefault := New(Options{Mode: ModeSuspend, Runner: newFakeRunner(), Getenv: env(noTmux), Environ: environ})
+		gotDefault, err := lDefault.Resume(sess, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotDefault.Cmd.Env != nil {
+			t.Errorf("default env = %q, want nil", gotDefault.Cmd.Env)
 		}
 	})
 }

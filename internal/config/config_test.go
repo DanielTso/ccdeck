@@ -77,6 +77,7 @@ group_by_project = true
 [resume]
 mode = "tmux-split"
 claude = "/opt/bin/claude"
+agy = "/opt/bin/agy"
 
 [keys]
 quit = ["q"]
@@ -102,7 +103,7 @@ cache_read = 0.15
 	want := Config{
 		Theme:  "mine",
 		Layout: Layout{PreviewRatio: 0.4, LivePanes: 6, GroupByProject: true},
-		Resume: Resume{Mode: "tmux-split", Claude: "/opt/bin/claude"},
+		Resume: Resume{Mode: "tmux-split", Claude: "/opt/bin/claude", Agy: "/opt/bin/agy"},
 		Keys:   map[string][]string{"quit": {"q"}, "fork": {"f", "ctrl+f"}},
 		Themes: map[string]Theme{
 			"mine":  {Base: "ember", Colors: map[string]string{"accent": "#f80", "border": "240", "text": "#FFFFFF"}},
@@ -147,6 +148,8 @@ func TestParseErrors(t *testing.T) {
 		{"wrong type", "[layout]\nlive_panes = \"four\"\n", []string{"test.toml", "live_panes"}},
 		{"bad mode", "[resume]\nmode = \"sideways\"\n", []string{"test.toml", "resume.mode", `"sideways"`}},
 		{"empty claude", "[resume]\nclaude = \" \"\n", []string{"resume.claude"}},
+		{"empty agy", "[resume]\nagy = \"\"\n", []string{"resume.agy"}},
+		{"blank agy", "[resume]\nagy = \" \"\n", []string{"resume.agy"}},
 		{"ratio too big", "[layout]\npreview_ratio = 1.5\n", []string{"layout.preview_ratio"}},
 		{"ratio too small", "[layout]\npreview_ratio = 0\n", []string{"layout.preview_ratio"}},
 		{"ratio nan", "[layout]\npreview_ratio = nan\n", []string{"layout.preview_ratio"}},

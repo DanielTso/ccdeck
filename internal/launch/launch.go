@@ -34,15 +34,20 @@ const (
 
 // Errors returned, wrapped with detail, when a launch is refused.
 var (
-	ErrClaudeNotFound = errors.New("claude binary not found")
-	ErrTmuxNotFound   = errors.New("tmux not available")
-	ErrNoProjectDir   = errors.New("project directory unavailable")
-	ErrLive           = errors.New("session is already running")
-	ErrBadMode        = errors.New("unknown resume mode")
+	ErrClaudeNotFound  = errors.New("claude binary not found")
+	ErrAgyNotFound     = errors.New("agy binary not found")
+	ErrTmuxNotFound    = errors.New("tmux not available")
+	ErrNoProjectDir    = errors.New("project directory unavailable")
+	ErrLive            = errors.New("session is already running")
+	ErrBadMode         = errors.New("unknown resume mode")
+	ErrUnsupportedFork = errors.New("forking is not supported for this session")
 )
 
 // configDirEnv is the variable Claude Code reads its directory from.
 const configDirEnv = "CLAUDE_CONFIG_DIR"
+
+// agyDirEnv is the variable agy reads its directory from.
+const agyDirEnv = "ANTIGRAVITY_CLI_DIR"
 
 // focusTimeout bounds the tmux query made by Focus.
 const focusTimeout = 2 * time.Second
@@ -55,6 +60,7 @@ const maxDepth = 64
 type Options struct {
 	Mode   Mode                // empty means ModeAuto
 	Claude string              // binary name or path; empty means "claude"
+	Agy    string              // binary name or path; empty means "agy"
 	Runner Runner              // nil means the real system
 	Procs  Procs               // nil means /proc
 	Getenv func(string) string // nil means os.Getenv
@@ -63,19 +69,26 @@ type Options struct {
 	// sessions and account. Leave it empty for the default ~/.claude with
 	// CLAUDE_CONFIG_DIR unset.
 	ClaudeDir string
-	Environ   func() []string // nil means os.Environ
+	// AgyDir is the Antigravity CLI directory ccdeck reads. When set, agy is
+	// started with ANTIGRAVITY_CLI_DIR pointing at it. Leave it empty for
+	// the default directory with ANTIGRAVITY_CLI_DIR unset.
+	AgyDir  string
+	Environ func() []string // nil means os.Environ
 }
 
 // Launcher implements core.Launcher.
 type Launcher struct {
 	mode   Mode
 	claude string
+	agy    string
 	runner Runner
 	procs  Procs
 	getenv func(string) string
 	// claudeDir is passed to claude as CLAUDE_CONFIG_DIR when not empty.
 	claudeDir string
-	environ   func() []string
+	// agyDir is passed to agy as ANTIGRAVITY_CLI_DIR when not empty.
+	agyDir  string
+	environ func() []string
 }
 
 var _ core.Launcher = (*Launcher)(nil)
@@ -85,11 +98,13 @@ func New(opts Options) *Launcher {
 	l := &Launcher{
 		mode:   opts.Mode,
 		claude: opts.Claude,
+		agy:    opts.Agy,
 		runner: opts.Runner,
 		procs:  opts.Procs,
 		getenv: opts.Getenv,
 
 		claudeDir: opts.ClaudeDir,
+		agyDir:    opts.AgyDir,
 		environ:   opts.Environ,
 	}
 	if l.mode == "" {
@@ -97,6 +112,9 @@ func New(opts Options) *Launcher {
 	}
 	if l.claude == "" {
 		l.claude = "claude"
+	}
+	if l.agy == "" {
+		l.agy = "agy"
 	}
 	if l.runner == nil {
 		l.runner = systemRunner{}
@@ -113,8 +131,9 @@ func New(opts Options) *Launcher {
 	return l
 }
 
-// Resume builds `claude --resume <id>` (with --fork-session when fork is set)
-// in the session's project directory. It refuses a session that is running.
+// Resume builds a resume command for s in its project directory. It refuses a
+// session that is running, and refuses forking for sessions whose harness does
+// not support it.
 func (l *Launcher) Resume(s core.Session, fork bool) (core.Launch, error) {
 	if s.Live != nil {
 		return core.Launch{}, fmt.Errorf("%w: %s is running as pid %d in %s; focus it instead of resuming it",
@@ -123,16 +142,29 @@ func (l *Launcher) Resume(s core.Session, fork bool) (core.Launch, error) {
 	if s.ID == "" || strings.HasPrefix(s.ID, "-") {
 		return core.Launch{}, fmt.Errorf("cannot resume: %q is not a session id", s.ID)
 	}
+	if s.Source == "agy" {
+		if fork {
+			return core.Launch{}, fmt.Errorf("%w: agy does not support --fork-session", ErrUnsupportedFork)
+		}
+		if err := checkDir(s.ProjectDir); err != nil {
+			return core.Launch{}, err
+		}
+		agyBin, err := l.findAgy()
+		if err != nil {
+			return core.Launch{}, err
+		}
+		return l.build(s.ProjectDir, agyBin, []string{"--resume", s.ID}, agyDirEnv, l.agyDir)
+	}
 	args := []string{"--resume", s.ID}
 	if fork {
 		args = append(args, "--fork-session")
 	}
-	return l.build(s.ProjectDir, args)
+	return l.buildClaude(s.ProjectDir, args)
 }
 
 // New builds `claude` in dir.
 func (l *Launcher) New(dir string) (core.Launch, error) {
-	return l.build(dir, nil)
+	return l.buildClaude(dir, nil)
 }
 
 // Focus finds the tmux pane whose process tree contains the session's process
@@ -164,8 +196,7 @@ func (l *Launcher) Focus(s core.Session) (core.Launch, bool) {
 	return core.Launch{Cmd: cmd, Detached: true}, true
 }
 
-// build checks everything a launch needs and returns the command.
-func (l *Launcher) build(dir string, claudeArgs []string) (core.Launch, error) {
+func (l *Launcher) buildClaude(dir string, claudeArgs []string) (core.Launch, error) {
 	if err := checkDir(dir); err != nil {
 		return core.Launch{}, err
 	}
@@ -173,17 +204,25 @@ func (l *Launcher) build(dir string, claudeArgs []string) (core.Launch, error) {
 	if err != nil {
 		return core.Launch{}, err
 	}
+	return l.build(dir, claude, claudeArgs, configDirEnv, l.claudeDir)
+}
+
+// build checks everything a launch needs and returns the command.
+func (l *Launcher) build(dir, bin string, args []string, envKey, envVal string) (core.Launch, error) {
+	if err := checkDir(dir); err != nil {
+		return core.Launch{}, err
+	}
 	mode, err := l.effectiveMode()
 	if err != nil {
 		return core.Launch{}, err
 	}
 	if mode == ModeSuspend {
-		cmd := exec.Command(claude, claudeArgs...)
+		cmd := exec.Command(bin, args...)
 		cmd.Dir = dir
-		if l.claudeDir != "" {
-			// The child inherits ccdeck's environment, with the Claude
-			// directory set last so it wins over any earlier value.
-			cmd.Env = append(l.environ(), configDirEnv+"="+l.claudeDir)
+		if envVal != "" {
+			// The child inherits ccdeck's environment, with the tool directory
+			// set last so it wins over any earlier value.
+			cmd.Env = append(l.environ(), envKey+"="+envVal)
 		}
 		return core.Launch{Cmd: cmd}, nil
 	}
@@ -196,13 +235,13 @@ func (l *Launcher) build(dir string, claudeArgs []string) (core.Launch, error) {
 		sub = "split-window"
 	}
 	argv := []string{sub, "-c", dir}
-	if l.claudeDir != "" {
+	if envVal != "" {
 		// A tmux window gets the tmux server's environment, not ours, so
-		// the Claude directory has to be passed explicitly (tmux 3.0+).
-		argv = append(argv, "-e", configDirEnv+"="+l.claudeDir)
+		// the tool directory has to be passed explicitly (tmux 3.0+).
+		argv = append(argv, "-e", envKey+"="+envVal)
 	}
-	argv = append(argv, claude)
-	argv = append(argv, claudeArgs...)
+	argv = append(argv, bin)
+	argv = append(argv, args...)
 	return core.Launch{Cmd: exec.Command(tmux, argv...), Detached: true}, nil
 }
 
@@ -231,14 +270,22 @@ func (l *Launcher) effectiveMode() (Mode, error) {
 // findClaude resolves the claude binary to an absolute path, so the command
 // does not depend on the working directory it later runs in.
 func (l *Launcher) findClaude() (string, error) {
-	path, err := l.runner.LookPath(l.claude)
+	return l.findBin(l.claude, ErrClaudeNotFound, "install Claude Code or set [resume] claude in the config file")
+}
+
+// findAgy resolves the agy binary to an absolute path.
+func (l *Launcher) findAgy() (string, error) {
+	return l.findBin(l.agy, ErrAgyNotFound, "install agy or set [resume] agy in the config file")
+}
+
+func (l *Launcher) findBin(bin string, notFound error, hint string) (string, error) {
+	path, err := l.runner.LookPath(bin)
 	if err != nil {
-		return "", fmt.Errorf("%w: %q is not on PATH; install Claude Code or set [resume] claude in the config file",
-			ErrClaudeNotFound, l.claude)
+		return "", fmt.Errorf("%w: %q is not on PATH; %s", notFound, bin, hint)
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", fmt.Errorf("%w: %q: %w", ErrClaudeNotFound, l.claude, err)
+		return "", fmt.Errorf("%w: %q: %w", notFound, bin, err)
 	}
 	return abs, nil
 }

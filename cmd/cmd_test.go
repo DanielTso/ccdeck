@@ -43,7 +43,7 @@ func TestVersionRejectsArgs(t *testing.T) {
 
 func TestPersistentFlagsDeclared(t *testing.T) {
 	root := NewRootCmd()
-	for _, name := range []string{"claude-dir", "config", "theme", "demo"} {
+	for _, name := range []string{"claude-dir", "agy-dir", "config", "theme", "demo"} {
 		if root.PersistentFlags().Lookup(name) == nil {
 			t.Errorf("persistent flag --%s is not declared", name)
 		}

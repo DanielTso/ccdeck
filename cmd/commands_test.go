@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	fixtureID    = "5f1e2d3c-0000-4000-8000-00000000abcd"
-	fixtureTitle = "Tidy the invented widget factory"
+	fixtureID       = "5f1e2d3c-0000-4000-8000-00000000abcd"
+	fixtureTitle    = "Tidy the invented widget factory"
+	agyFixtureID    = "9b2c3d4e-0000-4000-8000-00000000ef12"
+	agyFixtureTitle = "Build the quantum sprockets"
 )
 
 // isolate points every directory ccdeck uses at temporary ones and returns
@@ -27,6 +29,7 @@ func isolate(t *testing.T) string {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("ANTIGRAVITY_CLI_DIR", filepath.Join(t.TempDir(), "no-agy"))
 	t.Setenv("PATH", t.TempDir()) // doctor must not find tmux or claude
 	dir := t.TempDir()
 	lines := []string{
@@ -502,5 +505,215 @@ func TestContextLong(t *testing.T) {
 		if got := contextLong(tt.s); got != tt.want {
 			t.Errorf("contextLong(%d of %d) = %q, want %q", tt.s.ContextTokens, tt.s.ContextWindow, got, tt.want)
 		}
+	}
+}
+
+// isolateAgy returns a temporary Antigravity CLI directory holding one ended
+// session newer than isolate's Claude fixture.
+func isolateAgy(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	lines := []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-11T12:00:00.000Z","content":"` + agyFixtureTitle + `"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-11T12:00:05.000Z","model":"gemini-2.5-pro","input_tokens":200,"cache_read_tokens":50,"output_tokens":40,"content":"Sprockets built.","tool_calls":[{"name":"read_file","args":{"Path":"/work/sprockets/main.go"}}]}`,
+		`not json`,
+	}
+	writeFile(t, filepath.Join(dir, "brain", agyFixtureID, ".system_generated", "logs", "transcript.jsonl"), strings.Join(lines, "\n")+"\n")
+	return dir
+}
+
+func TestAgyList(t *testing.T) {
+	isolate(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "no-claude"))
+	agyDir := isolateAgy(t)
+
+	out, err := run(t, "list", "--agy-dir", agyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ID", agyFixtureID[:8], "ended", "gemini-2.5-pro", agyFixtureTitle, "/work/sprockets"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("table lacks %q:\n%s", want, out)
+		}
+	}
+
+	out, err = run(t, "list", "--json", "--agy-dir", agyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessions []core.Session
+	if err := json.Unmarshal([]byte(out), &sessions); err != nil {
+		t.Fatalf("not JSON sessions: %v\n%s", err, out)
+	}
+	if len(sessions) != 1 || sessions[0].ID != agyFixtureID || sessions[0].Source != "agy" || sessions[0].Turns != 1 {
+		t.Errorf("sessions = %+v", sessions)
+	}
+}
+
+func TestListMergedClaudeAndAgy(t *testing.T) {
+	claudeDir := isolate(t)
+	agyDir := isolateAgy(t)
+
+	out, err := run(t, "list", "--claude-dir", claudeDir, "--agy-dir", agyDir, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessions []core.Session
+	if err := json.Unmarshal([]byte(out), &sessions); err != nil {
+		t.Fatalf("not JSON sessions: %v\n%s", err, out)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("got %d sessions, want 2: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != agyFixtureID || sessions[0].Source != "agy" {
+		t.Errorf("sessions[0] = %+v, want agy session first", sessions[0])
+	}
+	if sessions[1].ID != fixtureID {
+		t.Errorf("sessions[1] = %+v, want claude session second", sessions[1])
+	}
+	if !sessions[0].LastActivity.After(sessions[1].LastActivity) {
+		t.Errorf("sessions not sorted by LastActivity descending: %v <= %v", sessions[0].LastActivity, sessions[1].LastActivity)
+	}
+}
+
+func TestAgyShow(t *testing.T) {
+	isolate(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "no-claude"))
+	agyDir := isolateAgy(t)
+
+	out, err := run(t, "show", agyFixtureID[:6], "--agy-dir", agyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{agyFixtureID, "source     agy", agyFixtureTitle, "agy  Sprockets built."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "claude  Sprockets built.") {
+		t.Errorf("agy show used claude tag:\n%s", out)
+	}
+}
+
+func TestOpenStoreWithUnsetHome(t *testing.T) {
+	claudeDir := isolate(t)
+	agyDir := isolateAgy(t)
+	t.Setenv("HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("ANTIGRAVITY_CLI_DIR", "")
+
+	out, err := run(t, "list", "--claude-dir", claudeDir, "--json")
+	if err != nil {
+		t.Fatalf("list --claude-dir with unset HOME: %v", err)
+	}
+	if !strings.Contains(out, fixtureID) {
+		t.Errorf("list output missing claude session: %s", out)
+	}
+
+	out, err = run(t, "list", "--agy-dir", agyDir, "--json")
+	if err != nil {
+		t.Fatalf("list --agy-dir with unset HOME: %v", err)
+	}
+	if !strings.Contains(out, agyFixtureID) {
+		t.Errorf("list output missing agy session: %s", out)
+	}
+}
+
+func TestDoctorClaudeAndAgy(t *testing.T) {
+	claudeDir := isolate(t)
+	agyDir := isolateAgy(t)
+
+	out, err := run(t, "doctor", "--claude-dir", claudeDir, "--agy-dir", agyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Claude directory",
+		"1 directories, 1 session transcripts",
+		"Antigravity CLI directory",
+		"1 session transcript",
+		"3 read, 1 malformed and skipped",
+		"agy",
+		"colour profile",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestMissingAgyDir(t *testing.T) {
+	isolate(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "no-claude"))
+	missing := filepath.Join(t.TempDir(), "missing-agy")
+
+	for _, args := range [][]string{{"list"}, {"show", "abc"}} {
+		_, err := run(t, append(args, "--agy-dir", missing)...)
+		if err == nil || !strings.Contains(err.Error(), missing) || !strings.Contains(err.Error(), "--agy-dir") {
+			t.Errorf("%s: err = %v, want the directory and --agy-dir named", args[0], err)
+		}
+	}
+	out, err := run(t, "doctor", "--agy-dir", missing)
+	if err != nil {
+		t.Fatalf("doctor fails instead of reporting: %v", err)
+	}
+	if !strings.Contains(out, "Antigravity CLI directory") || !strings.Contains(out, "not run") {
+		t.Errorf("doctor output:\n%s", out)
+	}
+}
+
+func TestMissingBothDefaultDirs(t *testing.T) {
+	isolate(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "no-claude"))
+
+	_, err := run(t, "list")
+	if err == nil {
+		t.Fatal("expected error when both directories are missing")
+	}
+	for _, want := range []string{"--claude-dir", "CLAUDE_CONFIG_DIR", "--agy-dir", "ANTIGRAVITY_CLI_DIR", "ccdeck doctor"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+}
+
+func TestAgyPrices(t *testing.T) {
+	got := agyPrices(map[string]config.Price{"m": {Input: 1, Output: 2, CacheRead: 3, CacheWrite5m: 4, CacheWrite1h: 5}})
+	p := got["m"]
+	if p.Input != 1 || p.Output != 2 || p.CacheRead != 3 || p.CacheWrite5m != 4 || p.CacheWrite1h != 5 {
+		t.Errorf("price = %+v", p)
+	}
+}
+
+func TestLaunchAgyDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	def := filepath.Join(home, ".gemini", "antigravity-cli")
+	alt := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		s    settings
+		env  string
+		want string
+	}{
+		{"default, variable unset", settings{}, "", ""},
+		{"flag", settings{agyDir: alt}, "", alt},
+		{"flag naming the default", settings{agyDir: def}, "", ""},
+		{"relative flag becomes absolute", settings{agyDir: "rel/dir"}, "", filepath.Join(wd, "rel/dir")},
+		{"variable", settings{}, alt, alt},
+		{"flag beats variable", settings{agyDir: alt}, "/elsewhere", alt},
+		{"demo", settings{agyDir: alt, demo: true}, alt, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("ANTIGRAVITY_CLI_DIR", tt.env)
+			if got := launchAgyDir(tt.s, tt.env); got != tt.want {
+				t.Errorf("launchAgyDir = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

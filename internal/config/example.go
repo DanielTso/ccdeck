@@ -30,6 +30,8 @@ group_by_project = false
 mode = "auto"
 # The claude binary: a name looked up on PATH, or a full path.
 claude = "claude"
+# The agy binary: a name looked up on PATH, or a full path.
+agy = "agy"
 
 # Key bindings. Each action takes a list of keys; actions you leave out keep
 # their defaults. Press ? in ccdeck to see the actions.

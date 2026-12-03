@@ -21,10 +21,11 @@ var (
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "ccdeck",
-		Short: "Terminal dashboard for Claude Code sessions",
-		Long: `ccdeck is a companion to Claude Code. It reads the files Claude Code keeps
-under ~/.claude, shows every session across every project, follows the live
-ones, and hands the terminal to claude when you want to resume one.`,
+		Short: "Terminal dashboard for Claude Code and Antigravity CLI sessions",
+		Long: `ccdeck is a companion to Claude Code and Antigravity CLI. It reads the files
+Claude Code keeps under ~/.claude and Antigravity CLI keeps under
+~/.gemini/antigravity-cli, shows every session across every project, follows
+the live ones, and hands the terminal to claude or agy when you want to resume one.`,
 		Version:       versionString(),
 		SilenceUsage:  true,
 		SilenceErrors: false,
@@ -35,6 +36,7 @@ ones, and hands the terminal to claude when you want to resume one.`,
 
 	flags := root.PersistentFlags()
 	flags.String("claude-dir", "", "Claude Code directory (default $CLAUDE_CONFIG_DIR, else ~/.claude)")
+	flags.String("agy-dir", "", "Antigravity CLI directory (default $ANTIGRAVITY_CLI_DIR, else ~/.gemini/antigravity-cli)")
 	flags.String("config", "", "config file (default $XDG_CONFIG_HOME/ccdeck/config.toml)")
 	flags.String("theme", "", "colour theme, overriding the config file")
 	flags.Bool("demo", false, "use synthetic demo data instead of reading the Claude directory")
