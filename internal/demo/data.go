@@ -2,6 +2,8 @@ package demo
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,7 +32,8 @@ var rates = map[string]rate{
 
 func costOf(usage map[string]core.Usage) float64 {
 	var c float64
-	for m, u := range usage {
+	for _, m := range slices.Sorted(maps.Keys(usage)) {
+		u := usage[m]
 		r, ok := rates[m]
 		if !ok {
 			continue
