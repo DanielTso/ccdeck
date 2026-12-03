@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
+### Documentation
+
+- Updated `README.md` and `docs/ARCHITECTURE.md` to document Antigravity CLI (`agy`) support, `--agy-dir`, `[resume] agy`, `internal/agy`, and `MultiStore`.
+- Added project-level `GEMINI.md` rules for Antigravity CLI development.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

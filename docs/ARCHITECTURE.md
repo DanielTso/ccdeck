@@ -1,10 +1,11 @@
 # ccdeck architecture
 
-`ccdeck` is a terminal dashboard for Claude Code sessions. It is a companion to
-Claude Code, not a replacement: it reads the files Claude Code already keeps
-under `~/.claude`, shows every session across every project, follows the live
-ones, and hands the terminal to `claude` when you want to resume one. Chatting
-happens in Claude Code.
+`ccdeck` is a terminal dashboard for Claude Code and Antigravity CLI (`agy`)
+sessions. It is a companion to those CLIs, not a replacement: it reads the files
+Claude Code keeps under `~/.claude` and Antigravity CLI keeps under
+`~/.gemini/antigravity-cli`, shows every session across every project, follows
+the live ones, and hands the terminal to `claude` or `agy` when you want to
+resume one. Chatting happens in Claude Code or Antigravity CLI.
 
 Module `github.com/DanielTso/ccdeck`, binary `ccdeck`, Go 1.27.4 or newer, Linux first
 (WSL2 and Windows Terminal are the primary target), cross-compiles to macOS.
@@ -28,8 +29,13 @@ documents the one setting that enables it, and never edits that setting itself.
 
 ## Hard rules
 
-- **Read-only under the Claude directory.** Never create, modify or delete
-  anything there.
+- **Read-only under the agent directories (`~/.claude` and `~/.gemini/antigravity-cli`).**
+  Never create, modify or delete anything there.
+- **Regular-file and bounded-read discipline.** Check regular-file status
+  (`Lstat` / `Type().IsRegular()`) before opening untrusted paths (avoiding FIFO
+  hangs and symlink escapes) and bound file and line reads.
+- **No shell interpolation in launcher commands.** Commands in `internal/launch`
+  use direct argument vectors (`exec.Command` / tmux 3.0+ argv), never `sh -c`.
 - **Never open `sessions/*.key`** (they hold a peer secret) and never touch the
   sockets under `/run/user/*/cc-socks`.
 - **Never surface `attachment`, `api-request`, `api-request-blob`,
@@ -52,24 +58,29 @@ documents the one setting that enables it, and never edits that setting itself.
 main.go              thin: calls cmd.Execute
 cmd/                 cobra commands: root (the TUI), list, show, doctor, statusline,
                      version; completion is cobra's own
-internal/core/       FROZEN contract: Session, Entry, Store, Launcher. Stdlib only.
-                     Changed once, for the meter (see "Status-line meter").
+internal/core/       FROZEN contract: Session (with Source and Meter), Entry, Store,
+                     Launcher. Stdlib only.
 internal/claude/     parsers for everything under ~/.claude. No UI imports.
+internal/agy/        independent read-only parser, watcher and core.Store over
+                     ~/.gemini/antigravity-cli. Imports core and fsnotify only.
 internal/meter/      status-line meter: input decoding, state files. Imports core only.
-internal/index/      core.Store implementation: scan, cache, watch, live updates
+internal/index/      Claude Code core.Store (scan, cache, watch, live updates)
+                     plus ReadyStore and MultiStore (multi.go).
 internal/demo/       core.Store with synthetic, moving data (ccdeck --demo, tests)
-internal/config/     config file: theme, layout, keys, resume mode, prices
+internal/config/     config file: theme, layout, keys, resume mode/binaries, prices
 internal/launch/     core.Launcher implementation: suspend-and-exec, tmux
 internal/tui/        Bubble Tea v2 application
 ```
 
-Dependency direction, strictly: `core` ← `claude` ← `index`; `core` ← `meter`
-← `index`; `core` ← `demo`; `core` ← `launch`; `core` ← `tui`; `config`
-imports nothing internal; `cmd` wires them together, and imports `meter`
-itself to write reports. `tui` must not import `claude`, `index`, `config` or
-`launch`: it receives a `core.Store`, a `core.Launcher` and a plain
-`tui.Options` value. This is what lets the packages be built in parallel and
-tested with fakes.
+Dependency direction, strictly: `core` ← `claude` ← `index`; `core` ← `agy`;
+`core` ← `meter` ← `index`; `core` ← `demo`; `core` ← `launch`; `core` ← `tui`;
+`config` imports nothing internal; `cmd` wires them together, imports `meter`
+itself to write reports, and combines `index` and `agy` via `index.NewMulti`
+when both directories are available. `claude` and `agy` never import each
+other, and `tui` must not import `claude`, `agy`, `index`, `config`, `launch` or
+`meter`: it receives a `core.Store`, a `core.Launcher` and a plain `tui.Options`
+value. This is what lets the packages be built in parallel and tested with
+fakes.
 
 `internal/core/core.go` is already written. Read it first. Do not change it; if
 you believe it is wrong, say so in your report instead. Its types carry `json`
@@ -219,6 +230,39 @@ A live session may have no transcript yet (nothing typed): still list it.
   `abovePromptTokens` for responses whose prompt is larger than that. Read only
   that key.
 
+## On-disk formats (Antigravity CLI)
+
+The Antigravity CLI directory is `--agy-dir`, else `$ANTIGRAVITY_CLI_DIR`, else
+`~/.gemini/antigravity-cli`. Everything below is relative to it.
+
+### `brain/<id>/.system_generated/logs/transcript.jsonl`
+
+Append-only JSON Lines, one record per conversation step. Every open checks
+regular-file status first (`os.Lstat` and post-open `File.Stat`), and reads are
+bounded (256 MiB per transcript, 16 MiB per line) and decoded tolerantly so
+oversized or malformed lines are skipped and counted.
+
+Lines have a top-level `type`:
+
+| type | use |
+|---|---|
+| `USER_INPUT` | Human prompt extracted from `<USER_REQUEST>…</USER_REQUEST>`, or from `content` when `source` is `USER_EXPLICIT` (with `<CONTEXT_SUMMARY>` lines stripped). |
+| `PLANNER_RESPONSE` | Model turn (`model`, `thinking`, `content`, `tool_calls`). Counts `Messages`, `ToolCalls`, `Usage` (`input_tokens`, `cache_read_tokens`, `output_tokens`), `ContextTokens` (`input_tokens + cache_read_tokens`), `Recent` burn-rate samples, and 15-minute local-day buckets. |
+| `GENERIC` | Tool results and step errors (`content`, `error`, `status == "ERROR"`), mapped to `EntryToolResult` (truncated to 2,000 runes). |
+
+### `brain/<id>/.system_generated/subagents/*.json`
+
+Subagent metadata files (`conversationId`, `subagentDescriptor.{typeName, role}`,
+`state`, `workspaceUris`), read with bounded regular-file reads (≤ 1 MiB) and
+tolerant JSON decoding. Claimed child conversations are folded into their parent
+session's `Usage`, `Subagents`, and daily buckets (breaking any mutual cycles so
+at least one root stays top-level). `ProjectDir` comes from the first `file://`
+entry in `workspaceUris`, falling back to paths extracted from `tool_calls`
+(preferring paths outside `/.gemini/`).
+
+Antigravity CLI exposes no live-process registry (`Session.Live` stays `nil`)
+and no account rate-limit windows (`Limits` returns empty).
+
 ## Cost
 
 In order: (1) `cost-state.totalCostUSD` when it is above zero and no assistant
@@ -314,6 +358,40 @@ directory.
   day's totals are right in whatever time zone `Daily` runs; its cost is an
   estimate, and 0 unless every model used that day has a price.
 - **Subscribers** get buffered, coalesced, non-blocking events.
+- **`ReadyStore` and `MultiStore` (`multi.go`):** `ReadyStore` pairs `core.Store`
+  with `Ready() <-chan struct{}`. `MultiStore` (`NewMulti`) combines one or more
+  non-nil `ReadyStore` children (typically the Claude Code `index.Store` and
+  `agy.Store`):
+  - `Ready` closes once every child store is ready.
+  - `Sessions` concatenates and re-sorts by `LastActivity` descending (tie-broken
+    by `ID` ascending); `Session` returns the first match; `Entries` routes to
+    the owning child store.
+  - `SearchPrompts` merges hits across children, sorted newest first and
+    truncated to `limit`.
+  - `Daily` merges day buckets and deduplicates `SessionIDs` across stores,
+    preserving per-day cost completeness (`CostUSD` stays 0 for a day if any
+    store had usage with `CostUSD == 0` that day).
+  - `Limits` returns the freshest non-empty rate-limit snapshot across children.
+  - `Subscribe` fans in child store events with coalescing.
+
+## `internal/agy`
+
+Independent read-only `core.Store` + `Ready()` implementation over
+`~/.gemini/antigravity-cli` (`paths.go`, `parse.go`, `wire.go`, `store.go`,
+`events.go`, `days.go`). Imports only the standard library, `fsnotify`, and
+`internal/core`; it never imports `internal/claude` or `internal/index`.
+
+- **Start-up and caching:** scans `brain/` transcripts (reusing in-memory parsed
+  state when path, size and mtime match) and subagent metadata, resolves and
+  folds subagent trees into their parent sessions (`Source: "agy"`), estimates
+  cost from `[prices]` (`CostEstimated` or `CostNone`), and closes `Ready`.
+- **Watching:** `fsnotify` on the Antigravity CLI directory, `brain/`, and each
+  conversation's `.system_generated/logs` and `.system_generated/subagents`
+  directories (50 ms debounce), backed by a 5-second polling fallback.
+  `events.go` delivers buffered, coalesced, non-blocking `core.Event` updates.
+- **Entries & Daily:** `Entries` parses the transcript on demand; `Daily`
+  aggregates 15-minute local-day usage buckets (`days.go`); `Limits` returns
+  `nil, time.Time{}`.
 
 ## `internal/demo`
 
@@ -326,9 +404,11 @@ screenshots reproduced. No real names, paths or prompts from this machine.
 
 ## `internal/launch`
 
-Implements `core.Launcher`. Resume is `claude --resume <id>` (plus
-`--fork-session` to fork) with the working directory set to
-`Session.ProjectDir`; new is `claude` in a directory.
+Implements `core.Launcher`. Resume dispatches on `Session.Source`: Claude
+sessions run `claude --resume <id>` (plus `--fork-session` to fork), while
+`agy` sessions (`s.Source == "agy"`) run `agy --resume <id>` and refuse forking
+with `ErrUnsupportedFork`. Both run with the working directory set to
+`Session.ProjectDir`. `New` runs `claude` in a directory.
 
 Modes (`[resume] mode` in config): `suspend` returns a non-detached launch, and
 the UI hands over the terminal with `tea.ExecProcess`; `tmux-window` and
@@ -343,12 +423,15 @@ session's pid (walk parents through `/proc/<pid>/stat`), and return
 
 A session that is already running must not be resumed a second time: the UI
 offers Focus, and otherwise explains where the session is running. When ccdeck
-reads a Claude directory other than the default `~/.claude` (from `--claude-dir`
-or `CLAUDE_CONFIG_DIR`), `claude` is started with `CLAUDE_CONFIG_DIR` set to it,
-in every mode, so it finds the same sessions and account.
+reads non-default directories (`Options.ClaudeDir` / `Options.AgyDir`, from
+flags or `CLAUDE_CONFIG_DIR` / `ANTIGRAVITY_CLI_DIR`), `claude` is started with
+`CLAUDE_CONFIG_DIR` and `agy` with `ANTIGRAVITY_CLI_DIR` set, in every mode
+(including tmux `-e`), so they find the same sessions and account.
 
-The `claude` binary is found on `PATH` (overridable in config). Everything that
-shells out goes through one small interface so tests never run tmux or claude.
+The `claude` and `agy` binaries are found on `PATH` (overridable via `[resume]`
+in config). Commands are built as direct argument vectors with zero shell
+interpolation, and everything that shells out goes through one small interface
+so tests never run tmux, claude, or agy.
 
 ## `internal/config`
 
@@ -370,6 +453,7 @@ group_by_project = false
 [resume]
 mode = "auto"              # auto | suspend | tmux-window | tmux-split
 claude = "claude"
+agy = "agy"
 
 [keys]                     # action = ["key", ...]; unlisted actions keep defaults
 quit = ["q", "ctrl+c"]
@@ -412,9 +496,10 @@ a `tea.Cmd`.
 
 1. **Sessions** (`1`): list on the left, preview on the right. Each row: status
    mark, title, project, age, and as the width allows model and a small context
-   gauge; group headers when grouped. Preview: metadata, usage, cost (and
-   which source: ccdeck's estimate or Claude Code's), subagents, and the tail
-   of the conversation.
+   gauge; group headers when grouped. Preview: metadata (showing `Session.Source`
+   subtly alongside status/age when present), usage, cost (and which source:
+   ccdeck's estimate or Claude Code's), subagents, and the tail of the
+   conversation.
    `enter` resume (or focus when live), `f` fork, `n` new session in that
    project, `o` open the full transcript, `/` fuzzy filter, `p` prompt search,
    `s` cycle sort (recent, project, context, cost), `g` group by project,
@@ -471,22 +556,28 @@ never by byte length.
 ## `cmd`
 
 - `ccdeck` — the TUI. Flags, shared by every command except `statusline`, which
-  takes none of them: `--claude-dir`, `--config`, `--theme`, `--demo`, and
-  `-v`/`--version`. `--theme` means something only to the TUI and is ignored by
-  the other commands. `--demo` swaps in the demo store for the TUI, `list` and
-  `show`; `doctor` ignores it and says so, because it exists to inspect the real
-  directory. A `--config` file that is missing is an error; only the default
-  path may be missing.
+  takes none of them: `--claude-dir`, `--agy-dir`, `--config`, `--theme`,
+  `--demo`, and `-v`/`--version`. `--theme` means something only to the TUI and
+  is ignored by the other commands. `--demo` swaps in the demo store for the
+  TUI, `list` and `show`; `doctor` ignores it and says so, because it exists to
+  inspect the real directories. A `--config` file that is missing is an error;
+  only the default path may be missing. Unless `--demo` is set, `openStore`
+  opens both the Claude (`index.Store`) and Antigravity CLI (`agy.Store`)
+  stores—tolerating either missing by default, failing if an explicit
+  `--claude-dir`/`--agy-dir` is unreadable or both are absent, and combining
+  them with `index.NewMulti` when both are available.
 - `ccdeck list [--json] [--live]` — sessions as a table or JSON (`core.Session`,
   meter report included).
-- `ccdeck show <id> [--json] [-n N | --entries N]` — one session's summary and
-  recent entries (20 by default, `0` for all). Ids may be abbreviated to a
-  unique prefix; an ambiguous or unknown one is an error.
-- `ccdeck doctor` — what was found: directories, counts, skipped lines, parse
-  time, price tiers in use, live sessions, the status-line meter (whether it is
-  feeding, the limits last reported, the setting that enables it), tmux, config
-  path, colour profile, and an example config. The first thing to run when
-  Claude Code changes a format.
+- `ccdeck show <id> [--json] [-n N | --entries N]` — one session's summary
+  (including `source` when present) and recent entries (20 by default, `0` for
+  all, labelling `agy` assistant text entries as `agy`). Ids may be abbreviated
+  to a unique prefix; an ambiguous or unknown one is an error.
+- `ccdeck doctor` — what was found: both the Claude directory (`index`) and
+  Antigravity CLI directory (`agy`), counts, skipped lines, parse time, price
+  tiers in use, live sessions, the status-line meter (whether it is feeding, the
+  limits last reported, the setting that enables it), tmux, `claude` and `agy`
+  binaries, config path, colour profile, and an example config. The first thing
+  to run when Claude Code or Antigravity CLI changes a format.
 - `ccdeck statusline [--wrap '<command>'] [--wrap-timeout D]` — the meter's
   helper, below. It parses its own arguments and never fails.
 - `ccdeck version`, also `ccdeck --version`.

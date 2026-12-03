@@ -4,13 +4,15 @@
 [![Release](https://img.shields.io/github/v/release/DanielTso/ccdeck)](https://github.com/DanielTso/ccdeck/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`ccdeck` is a terminal dashboard for Claude Code sessions. It lists every session in every project, follows the
-running ones (status, context fill, tokens, cost), shows several live conversations side by side, and hands the
-terminal to `claude` when you want to resume one.
+`ccdeck` is a terminal dashboard for Claude Code and Antigravity CLI (`agy`) sessions. It lists every session in
+every project, follows the running ones (status, context fill, tokens, cost), shows several live conversations side by
+side, and hands the terminal to `claude` or `agy` when you want to resume one.
 
-It is a companion that reads the files Claude Code already keeps under `~/.claude`. It never sends prompts, never
-approves permission requests, and never writes to the Claude directory: you chat and approve in Claude Code, and
-use ccdeck to see what is going on and to get back into a session.
+It is a read-only companion that reads the files Claude Code keeps under `~/.claude` and Antigravity CLI keeps under
+`~/.gemini/antigravity-cli`, merging sessions from both into one list sorted by last activity. Either default directory
+may be missing as long as at least one exists. It never sends prompts, never approves permission requests, and never
+writes to either directory: you chat and approve in Claude Code or Antigravity CLI, and use ccdeck to see what is going
+on and to get back into a session.
 
 ## What it looks like
 
@@ -111,14 +113,14 @@ Tagged releases (`vX.Y.Z`) publish `tar.gz` archives for Linux and macOS (amd64 
 `make snapshot` builds them locally without publishing. Linux (WSL2 included) is the primary target; see
 [Platforms](#platforms).
 
-Optional runtime dependencies: `claude` on `PATH` to resume, fork or start sessions, and `tmux` for the tmux
-resume modes and for focusing a running session.
+Optional runtime dependencies: `claude` or `agy` on `PATH` to resume sessions (`claude` also supports forking and
+starting new sessions), and `tmux` for the tmux resume modes and for focusing a running session.
 
 ## Quick start
 
 ```sh
 ccdeck --demo      # try it on invented data first; q quits
-ccdeck doctor      # check that ccdeck can read your Claude directory
+ccdeck doctor      # check that ccdeck can read your Claude and Antigravity CLI directories
 ccdeck             # the real thing
 ```
 
@@ -151,17 +153,18 @@ unfolds it. `ctrl+c` always quits, even if you rebind `quit`.
 
 ### Sessions (`1`)
 
-Every session in every project. Each row shows a status mark, title, project, how full the context window is (or
-the token count when the window size is unknown) and time since last activity; a list 78 columns wide or more
-adds the model, and one 110 or more draws a gauge bar beside the percentage. The preview shows project, branch,
-model, start time, context, tokens, cost, turns, subagents and the tail of the conversation. Below 100 columns
-the preview moves under the list, and a short window hides it.
+Every session in every project, merging Claude Code and Antigravity CLI sessions by last activity. Each row shows a
+status mark, title, project, how full the context window is (or the token count when the window size is unknown) and
+time since last activity; a list 78 columns wide or more adds the model, and one 110 or more draws a gauge bar beside
+the percentage. The preview shows a subtle source badge (`claude` / `agy`), project, branch, model, start time,
+context, tokens, cost, turns, subagents and the tail of the conversation. Below 100 columns the preview moves under
+the list, and a short window hides it.
 
 | Key | Action |
 | --- | --- |
 | `enter` | Resume the session; for a running session, focus it (needs tmux, see [below](#resume-fork-new-and-focus)) |
-| `f` | Fork: resume into a new session id and leave the original untouched (ended sessions only) |
-| `n` | New session in the selected session's project directory |
+| `f` | Fork: resume into a new session id and leave the original untouched (ended Claude Code sessions only) |
+| `n` | New `claude` session in the selected session's project directory |
 | `/` | Fuzzy filter on title, project and branch; `enter` keeps it, `esc` clears it |
 | `p` | Search past prompts; `enter` jumps to the session that prompt belongs to, `esc` closes |
 | `s` | Cycle sort: recent, project, context, cost |
@@ -169,7 +172,7 @@ the preview moves under the list, and a short window hides it.
 | `a` | Cycle scope: all, live, ended |
 
 The filter is a fuzzy (subsequence) match, so short filters can match more than you expect. Prompt search is a
-plain case-insensitive substring search over Claude Code's `history.jsonl`, newest first.
+plain case-insensitive substring search across Claude Code's `history.jsonl` and Antigravity CLI transcripts, newest first.
 
 ### Live (`2`)
 
@@ -240,17 +243,18 @@ Flags that every command accepts, except `statusline`, which takes none of them 
 
 | Flag | Meaning |
 | --- | --- |
-| `--claude-dir DIR` | Claude Code directory. Default: `$CLAUDE_CONFIG_DIR`, else `~/.claude`. A directory that does not exist or cannot be read is an error (`doctor` still reports on it) |
+| `--claude-dir DIR` | Claude Code directory. Default: `$CLAUDE_CONFIG_DIR`, else `~/.claude`. A directory named here that does not exist or cannot be read is an error (`doctor` still reports on it) |
+| `--agy-dir DIR` | Antigravity CLI directory. Default: `$ANTIGRAVITY_CLI_DIR`, else `~/.gemini/antigravity-cli`. A directory named here that does not exist or cannot be read is an error (`doctor` still reports on it). When neither `--claude-dir` nor `--agy-dir` is set, either default directory may be missing as long as at least one exists |
 | `--config FILE` | Config file. Default: `$XDG_CONFIG_HOME/ccdeck/config.toml`. A file named here must exist |
 | `--theme NAME` | Colour theme, overriding the config file (dashboard only) |
-| `--demo` | Use invented data and read nothing from the Claude directory (`doctor` ignores it and says so) |
+| `--demo` | Use invented data and read nothing from the Claude or Antigravity CLI directories (`doctor` ignores it and says so) |
 
 ### `ccdeck list`
 
 Prints sessions, most recently active first, as a table. `--live` keeps only sessions a running process owns;
-`--json` prints the sessions as a JSON array instead (the fields of `core.Session`: `id`, `title`, `projectDir`,
-`model`, `usage`, `contextTokens`, `contextWindow`, `costUSD`, `costKind` (`none`, `estimated`, `reported` or
-`claude`), `live`, `meter` (the status-line report, when there is one), and so on).
+`--json` prints the sessions as a JSON array instead (the fields of `core.Session`: `id`, `source` (`"claude"` or
+`"agy"`), `title`, `projectDir`, `model`, `usage`, `contextTokens`, `contextWindow`, `costUSD`, `costKind` (`none`,
+`estimated`, `reported` or `claude`), `live`, `meter` (the status-line report, when there is one), and so on).
 
 ```text
 ID        STATUS   ACTIVE  MODEL                      CONTEXT  TOKENS  COST    PROJECT                     TITLE
@@ -266,7 +270,7 @@ through the status-line meter), `-` when unknown.
 
 ### `ccdeck show <id>`
 
-One session's summary (status, process, project, branch, model, start and last activity, turns, context, cost,
+One session's summary (`source`, status, process, project, branch, model, start and last activity, turns, context, cost,
 the status-line meter's last report, tokens per model and price tier, such as `claude-opus-5-5 (fast)`,
 subagents) followed by its most recent conversation entries. `<id>` may be any prefix that
 matches only one session; an ambiguous or unknown prefix is an error that says so. `-n` sets how many entries to
@@ -286,8 +290,10 @@ Reports what ccdeck finds, then prints an example config file. Run it first when
 - the live sessions with pid, status, model and context;
 - the status-line meter: its state directory and reports, whether it is feeding (a live session has a report
   written since it started), the rate limits last reported, and the setting that enables it when it is not;
-- `tmux` (version, and whether you are inside it), the `claude` binary, the effective resume mode, the config file
-  and whether it exists, and the terminal's colour profile.
+- the Antigravity CLI directory and what is in it: `brain/` transcripts, sessions and files read, lines read and
+  **malformed lines skipped**, scan time, directory watches (or "polling only"), and any warnings;
+- `tmux` (version, and whether you are inside it), the `claude` and `agy` binaries, the effective resume mode, the
+  config file and whether it exists, and the terminal's colour profile.
 
 ## Configuration
 
@@ -317,6 +323,8 @@ group_by_project = false
 mode = "auto"
 # The claude binary: a name looked up on PATH, or a full path.
 claude = "claude"
+# The agy binary: a name looked up on PATH, or a full path.
+agy = "agy"
 
 # Key bindings. Each action takes a list of keys; actions you leave out keep
 # their defaults. Press ? in ccdeck to see the actions.
@@ -429,20 +437,22 @@ name, an unknown token and a bad colour are errors that name the key (for exampl
 
 ## Resume, fork, new and focus
 
-Resuming runs `claude --resume <session id>` in the session's project directory; forking adds `--fork-session`;
-a new session runs `claude` in the project directory of the selected session. ccdeck passes no other flags. When
-ccdeck reads a Claude directory other than the default `~/.claude` (from `--claude-dir` or `CLAUDE_CONFIG_DIR`),
-`claude` is started with `CLAUDE_CONFIG_DIR` set to it, in every mode, so it finds the same sessions and account.
-One launch runs at a time: a second `enter`, `f` or `n` while `claude` is starting is ignored.
-The `claude` binary is looked up on `PATH` (set `[resume] claude` for another name or a full path). Where the
-command runs is `[resume] mode`:
+Resuming a Claude Code session runs `claude --resume <session id>` in the session's project directory; forking adds
+`--fork-session`; a new session (`n`) runs `claude` in the project directory of the selected session. Resuming an
+Antigravity CLI session runs `agy --resume <session id>` in the session's project directory; forking (`--fork-session`)
+is Claude Code–only and returns an error for `agy` sessions. ccdeck passes no other flags. When ccdeck reads a
+non-default directory (from `--claude-dir`/`CLAUDE_CONFIG_DIR` or `--agy-dir`/`ANTIGRAVITY_CLI_DIR`), `claude` or `agy`
+is started with `CLAUDE_CONFIG_DIR` or `ANTIGRAVITY_CLI_DIR` set to it, in every mode, so it finds the same sessions
+and account. One launch runs at a time: a second `enter`, `f` or `n` while a session is starting is ignored.
+The `claude` and `agy` binaries are looked up on `PATH` (set `[resume] claude` or `[resume] agy` for another name or a
+full path). Where the command runs is `[resume] mode`:
 
 | Mode | Behaviour |
 | --- | --- |
 | `auto` (default) | `tmux-window` when ccdeck runs inside tmux (`$TMUX` is set), otherwise `suspend` |
-| `suspend` | ccdeck steps aside and gives its terminal to `claude`; when `claude` exits, the dashboard returns and refreshes |
-| `tmux-window` | Opens `claude` in a new tmux window; ccdeck keeps running. Needs tmux; outside tmux this is an error |
-| `tmux-split` | Splits the current tmux window and runs `claude` in the new pane. Same requirements |
+| `suspend` | ccdeck steps aside and gives its terminal to `claude` or `agy`; when it exits, the dashboard returns and refreshes |
+| `tmux-window` | Opens `claude` or `agy` in a new tmux window; ccdeck keeps running. Needs tmux; outside tmux this is an error |
+| `tmux-split` | Splits the current tmux window and runs `claude` or `agy` in the new pane. Same requirements |
 
 Without tmux, only `suspend` works, and `auto` means `suspend`. With tmux, `auto` gives you a window per session
 and keeps the dashboard on screen.
@@ -455,7 +465,7 @@ tmux does not know), the status line says the session is already running, as whi
 reached from here. Focus reads `/proc`, so it is Linux-only.
 
 Resume, fork and new fail with a message in the status line, and nothing is started, when the session's project
-directory no longer exists, when `claude` is not found, or when a tmux mode is configured outside tmux. In
+directory no longer exists, when `claude` or `agy` is not found, or when a tmux mode is configured outside tmux. In
 `--demo` the projects do not exist, so these actions fail by design.
 
 ## Status-line meter (opt-in)
@@ -601,14 +611,16 @@ Limits to keep in mind:
 ## Privacy
 
 ccdeck runs locally. It makes no network connections, sends no telemetry and fetches no prices; the only
-programs it starts are `claude` and `tmux`, when you ask (and, for the status-line helper, the command you give
+programs it starts are `claude`, `agy` and `tmux`, when you ask (and, for the status-line helper, the command you give
 `--wrap`).
 
 - **Reads**: under the Claude directory, session transcripts and subagent transcripts (`projects/`), the live
   session registry (`sessions/*.json`), `history.jsonl`, and the model catalog; plus Claude Code's global config file
   (`~/.claude.json`, or `.claude.json` inside a Claude directory you name), of which it uses only the price cache. It never opens `sessions/*.key` or the sockets, and it skips the transcript line
-  types that carry prompt plumbing and account details.
-- **Writes**: nothing under the Claude directory. Its only file is a cache of derived numbers at
+  types that carry prompt plumbing and account details. Under the Antigravity CLI directory, it reads
+  `brain/<id>/.system_generated/logs/transcript.jsonl` and `.system_generated/subagents/*.json` (folding subagents
+  into parent sessions and deriving `ProjectDir` from `workspaceUris` or tool-call paths).
+- **Writes**: nothing under the Claude or Antigravity CLI directories. Its only file is a cache of derived numbers at
   `$XDG_CACHE_HOME/ccdeck/` (default `~/.cache/ccdeck/`), one `index-<hash>.json` per Claude directory, mode 0600
   in a 0700 directory. It holds, per transcript: file size and modification time, how far ccdeck has read, line
   counts, the project directory path, git branch, model ids, message ids, timestamps and token counts per model,
@@ -646,11 +658,12 @@ make help         # all targets
 | `clean` | Remove `bin` and `dist` |
 
 Layout: `cmd/` (cobra commands), `internal/core` (the shared types: session, store, launcher),
-`internal/claude` (parsers for the Claude directory), `internal/index` (scan, cache, watch),
+`internal/claude` (parsers for the Claude directory), `internal/agy` (parsers and store for the Antigravity CLI
+directory), `internal/index` (scan, cache, watch, and `MultiStore` in `multi.go`),
 `internal/meter` (the status-line meter's input and state files), `internal/demo` (the `--demo` data),
 `internal/config`, `internal/launch` and `internal/tui` (Bubble Tea v2).
 `docs/ARCHITECTURE.md` describes the design, the on-disk formats and the hard rules. The tests use only
-synthetic fixtures and never read your real `~/.claude`.
+synthetic fixtures and never read your real `~/.claude` or `~/.gemini/antigravity-cli`.
 
 To look at the running UI without a terminal of your own, start it in tmux and read the screen back:
 
