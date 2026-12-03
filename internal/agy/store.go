@@ -58,16 +58,34 @@ type Stats struct {
 	Watching bool
 }
 
+const (
+	defaultDebounce      = 50 * time.Millisecond
+	defaultPollInterval  = 2 * time.Second
+	defaultLiveWindow    = 5 * time.Minute
+	defaultBusyWindow    = 15 * time.Second
+	defaultRunningWindow = 30 * time.Minute
+)
+
 type tuning struct {
-	debounce time.Duration
-	poll     time.Duration
-	noWatch  bool
+	debounce      time.Duration
+	poll          time.Duration
+	liveWindow    time.Duration
+	busyWindow    time.Duration
+	runningWindow time.Duration
+	noWatch       bool
+	procs         processFinder
+	now           func() time.Time
 }
 
 func defaultTuning() tuning {
 	return tuning{
-		debounce: 50 * time.Millisecond,
-		poll:     5 * time.Second,
+		debounce:      defaultDebounce,
+		poll:          defaultPollInterval,
+		liveWindow:    defaultLiveWindow,
+		busyWindow:    defaultBusyWindow,
+		runningWindow: defaultRunningWindow,
+		procs:         systemProcessFinder{},
+		now:           time.Now,
 	}
 }
 
@@ -89,6 +107,13 @@ type Store struct {
 	tn     tuning
 	start  time.Time
 	w      *fsnotify.Watcher
+
+	procs         processFinder
+	now           func() time.Time
+	liveWindow    time.Duration
+	busyWindow    time.Duration
+	runningWindow time.Duration
+	pollInterval  time.Duration
 
 	// Owned by the run goroutine.
 	cache map[string]cachedEntry
@@ -130,6 +155,28 @@ func newStore(opts Options, tn tuning) (*Store, error) {
 		return nil, err
 	}
 
+	if tn.debounce <= 0 {
+		tn.debounce = defaultDebounce
+	}
+	if tn.poll <= 0 {
+		tn.poll = defaultPollInterval
+	}
+	if tn.liveWindow <= 0 {
+		tn.liveWindow = defaultLiveWindow
+	}
+	if tn.busyWindow <= 0 {
+		tn.busyWindow = defaultBusyWindow
+	}
+	if tn.runningWindow <= 0 {
+		tn.runningWindow = defaultRunningWindow
+	}
+	if tn.procs == nil {
+		tn.procs = systemProcessFinder{}
+	}
+	if tn.now == nil {
+		tn.now = time.Now
+	}
+
 	log := opts.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -145,17 +192,23 @@ func newStore(opts Options, tn tuning) (*Store, error) {
 	}
 
 	s := &Store{
-		paths:  paths,
-		prices: maps.Clone(opts.Prices),
-		log:    log,
-		tn:     tn,
-		start:  time.Now(),
-		w:      w,
-		cache:  map[string]cachedEntry{},
-		sums:   map[string]published{},
-		kick:   make(chan struct{}, 1),
-		ready:  make(chan struct{}),
-		done:   make(chan struct{}),
+		paths:         paths,
+		prices:        maps.Clone(opts.Prices),
+		log:           log,
+		tn:            tn,
+		start:         time.Now(),
+		w:             w,
+		procs:         tn.procs,
+		now:           tn.now,
+		liveWindow:    tn.liveWindow,
+		busyWindow:    tn.busyWindow,
+		runningWindow: tn.runningWindow,
+		pollInterval:  tn.poll,
+		cache:         map[string]cachedEntry{},
+		sums:          map[string]published{},
+		kick:          make(chan struct{}, 1),
+		ready:         make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 
 	s.wg.Add(1)
@@ -244,6 +297,10 @@ func cloneSession(s core.Session) core.Session {
 	s.Usage = maps.Clone(s.Usage)
 	s.Recent = slices.Clone(s.Recent)
 	s.Subagents = slices.Clone(s.Subagents)
+	if s.Live != nil {
+		cp := *s.Live
+		s.Live = &cp
+	}
 	return s
 }
 
@@ -289,7 +346,7 @@ func (s *Store) Daily(days int) []core.DayUsage {
 	if days <= 0 {
 		return nil
 	}
-	y, m, d := time.Now().Date()
+	y, m, d := s.now().Date()
 	today := time.Date(y, m, d, 0, 0, 0, 0, time.Local)
 	out := make([]core.DayUsage, days)
 	idx := make(map[dayKey]int, days)
@@ -384,7 +441,7 @@ func (s *Store) run() {
 	s.addWatches()
 	s.scan(true)
 
-	ticker := time.NewTicker(s.tn.poll)
+	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -465,6 +522,9 @@ func (s *Store) scan(initial bool) {
 	slices.Sort(ids)
 	isSubagent := resolveSubagents(ids, parsedMap, metasMap)
 
+	proc, hasProc := s.procs.Find()
+	now := s.now()
+
 	newSums := make(map[string]published, len(ids))
 	var allPrompts []core.PromptHit
 	for _, id := range ids {
@@ -502,6 +562,25 @@ func (s *Store) scan(initial bool) {
 		} else {
 			sess.CostUSD = 0
 			sess.CostKind = core.CostNone
+		}
+
+		age := now.Sub(sess.LastActivity)
+		isRunning := pt.lastStatus == "RUNNING" && age <= s.runningWindow
+		if hasProc && (isRunning || age <= s.liveWindow) {
+			status := core.StatusIdle
+			if isRunning || age <= s.busyWindow {
+				status = core.StatusBusy
+			}
+			sess.Live = &core.Live{
+				PID:         proc.PID,
+				Name:        proc.Name,
+				Kind:        "interactive",
+				Status:      status,
+				StartedAt:   sess.StartedAt,
+				StatusSince: sess.LastActivity,
+			}
+		} else {
+			sess.Live = nil
 		}
 
 		newSums[id] = published{sum: sess, days: days}

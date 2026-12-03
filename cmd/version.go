@@ -22,6 +22,14 @@ func versionString() string {
 	return v + " (" + c + ")"
 }
 
+func effectiveVersion() string {
+	v := version
+	if info, ok := debug.ReadBuildInfo(); ok {
+		v, _ = fromBuildInfo(v, commit, info)
+	}
+	return v
+}
+
 // fromBuildInfo returns v and c with the module version and the short VCS
 // revision (marked -dirty when the tree had uncommitted changes) filled in for
 // whichever of them is still the unset default. Values set by ldflags win.

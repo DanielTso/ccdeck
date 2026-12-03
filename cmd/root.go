@@ -41,7 +41,7 @@ the live ones, and hands the terminal to claude or agy when you want to resume o
 	flags.String("theme", "", "colour theme, overriding the config file")
 	flags.Bool("demo", false, "use synthetic demo data instead of reading the Claude directory")
 
-	root.AddCommand(newListCmd(), newShowCmd(), newDoctorCmd(), newStatuslineCmd(), newVersionCmd())
+	root.AddCommand(newListCmd(), newShowCmd(), newDoctorCmd(), newStatuslineCmd(), newVersionCmd(), newUpdateCmd())
 	return root
 }
 

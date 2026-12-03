@@ -23,9 +23,10 @@ Module `github.com/DanielTso/ccdeck`, binary `ccdeck`, Go 1.27.4 or newer, Linux
    overridable from a config file.
 
 Non-goals for now: sending prompts into a session, approving permissions,
-embedding a terminal emulator, any network access, and changing Claude Code's
+embedding a terminal emulator, background network access, and changing Claude Code's
 settings. The status-line meter below is opt-in: ccdeck ships the helper and
 documents the one setting that enables it, and never edits that setting itself.
+Only the explicit `ccdeck update` subcommand makes network requests.
 
 ## Hard rules
 
@@ -41,7 +42,11 @@ documents the one setting that enables it, and never edits that setting itself.
 - **Never surface `attachment`, `api-request`, `api-request-blob`,
   `api-request-shape`, `session-owner` lines.** They are prompt plumbing and
   contain account details. Skip them while parsing.
-- **No network.** No telemetry, no price fetching.
+- **No background network calls.** `ccdeck`, `list`, `show`, `doctor`, and
+  `statusline` make zero network calls, send no telemetry, and fetch no prices.
+  Only the explicit `ccdeck update` subcommand (`cmd/update.go`) contacts GitHub
+  Releases over HTTPS (with an HTTPS-only redirect guard and SHA-256
+  verification against `checksums.txt`).
 - **The cache holds derived numbers only**, never conversation text, and is
   written with mode 0600 (directory 0700) under `$XDG_CACHE_HOME/ccdeck`
   (default `~/.cache/ccdeck`). The only other thing ccdeck writes is the
@@ -57,7 +62,7 @@ documents the one setting that enables it, and never edits that setting itself.
 ```
 main.go              thin: calls cmd.Execute
 cmd/                 cobra commands: root (the TUI), list, show, doctor, statusline,
-                     version; completion is cobra's own
+                     update, version; completion is cobra's own
 internal/core/       FROZEN contract: Session (with Source and Meter), Entry, Store,
                      Launcher. Stdlib only.
 internal/claude/     parsers for everything under ~/.claude. No UI imports.
@@ -260,8 +265,13 @@ at least one root stays top-level). `ProjectDir` comes from the first `file://`
 entry in `workspaceUris`, falling back to paths extracted from `tool_calls`
 (preferring paths outside `/.gemini/`).
 
-Antigravity CLI exposes no live-process registry (`Session.Live` stays `nil`)
-and no account rate-limit windows (`Limits` returns empty).
+On Linux, `internal/agy/proc_linux.go` checks `/proc` for a live, non-zombie
+`agy` process owned by the current effective UID; when one exists, sessions with
+trailing `status == "RUNNING"` within 30 minutes (`StatusBusy`) or `LastActivity`
+within 5 minutes (`StatusIdle`, or `StatusBusy` within 15 seconds) populate
+`Session.Live`. Non-Linux builds (`proc_other.go`) keep `Session.Live` as
+`nil`. Antigravity CLI exposes no account rate-limit windows (`Limits` returns
+empty).
 
 ## Cost
 
@@ -378,17 +388,20 @@ directory.
 
 Independent read-only `core.Store` + `Ready()` implementation over
 `~/.gemini/antigravity-cli` (`paths.go`, `parse.go`, `wire.go`, `store.go`,
-`events.go`, `days.go`). Imports only the standard library, `fsnotify`, and
-`internal/core`; it never imports `internal/claude` or `internal/index`.
+`events.go`, `days.go`, `proc.go`, `proc_linux.go`, `proc_other.go`). Imports
+only the standard library, `fsnotify`, and `internal/core`; it never imports
+`internal/claude` or `internal/index`.
 
 - **Start-up and caching:** scans `brain/` transcripts (reusing in-memory parsed
   state when path, size and mtime match) and subagent metadata, resolves and
   folds subagent trees into their parent sessions (`Source: "agy"`), estimates
   cost from `[prices]` (`CostEstimated` or `CostNone`), and closes `Ready`.
-- **Watching:** `fsnotify` on the Antigravity CLI directory, `brain/`, and each
-  conversation's `.system_generated/logs` and `.system_generated/subagents`
-  directories (50 ms debounce), backed by a 5-second polling fallback.
-  `events.go` delivers buffered, coalesced, non-blocking `core.Event` updates.
+- **Watching and live detection:** `fsnotify` on the Antigravity CLI directory,
+  `brain/`, and each conversation's `.system_generated/logs` and
+  `.system_generated/subagents` directories (50 ms debounce), backed by a
+  2-second polling fallback that also refreshes Linux `agy` process liveness
+  (`proc_linux.go`) and `busy`/`idle`/`ended` transitions. `events.go` delivers
+  buffered, coalesced, non-blocking `core.Event` updates.
 - **Entries & Daily:** `Entries` parses the transcript on demand; `Daily`
   aggregates 15-minute local-day usage buckets (`days.go`); `Limits` returns
   `nil, time.Time{}`.
@@ -580,6 +593,11 @@ never by byte length.
   to run when Claude Code or Antigravity CLI changes a format.
 - `ccdeck statusline [--wrap '<command>'] [--wrap-timeout D]` — the meter's
   helper, below. It parses its own arguments and never fails.
+- `ccdeck update [--check] [--version TAG]` — explicit opt-in HTTPS + SHA-256
+  self-updater (`cmd/update.go`), keeping all other commands network-free.
+  Rejects non-HTTPS URLs and redirects, verifies `checksums.txt`, extracts the
+  regular `ccdeck` binary with bounded reads, and replaces the target executable
+  atomically.
 - `ccdeck version`, also `ccdeck --version`.
 - `ccdeck completion <shell>` — completion script, generated by cobra.
 

@@ -4,7 +4,7 @@
 
 ## Non-Negotiable Invariants
 
-- **Read-only on agent directories**: Never write to `~/.claude`, `~/.gemini/antigravity-cli`, or any user settings/transcripts. No network calls, no credential/secret file reads.
+- **Read-only on agent directories**: Never write to `~/.claude`, `~/.gemini/antigravity-cli`, or any user settings/transcripts. No credential/secret file reads, and no network calls in normal operation (ONLY explicit `ccdeck update` contacts GitHub Releases over HTTPS with SHA-256 verification).
 - **Regular-file & bounded-read discipline**: Always check regular-file status (`Lstat` / `Type().IsRegular()`) before opening untrusted paths (avoid FIFO open hangs and symlink escapes) and bound file/line reads.
 - **No shell interpolation**: Commands in `internal/launch` must use direct argument vectors (`exec.Command` / tmux 3.0+ argv), never `sh -c`.
 
@@ -14,7 +14,7 @@
 - `internal/tui/`: Imports `internal/core` only — never `claude`, `agy`, `index`, `config`, `launch`, or `meter`.
 - `internal/claude/` and `internal/agy/`: Independent read-only parsers/stores; neither may import the other.
 - `internal/index/`: Claude Code store + `MultiStore` (`multi.go`) combining `ReadyStore` implementations.
-- `cmd/`: CLI wiring (`--claude-dir`, `--agy-dir`, `--config`, `--theme`, `--demo`), `list`, `show`, `doctor`, `statusline`, `version`.
+- `cmd/`: CLI wiring (`--claude-dir`, `--agy-dir`, `--config`, `--theme`, `--demo`), `list`, `show`, `doctor`, `statusline`, `update`, `version`.
 
 ## Deterministic Verification Gates
 

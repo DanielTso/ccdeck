@@ -31,12 +31,13 @@ func stampOf(fi os.FileInfo) fileStamp {
 }
 
 type parsedTranscript struct {
-	session core.Session
-	prompts []core.PromptHit
-	days    dayBuckets
-	lines   int
-	skipped int
-	stamp   fileStamp
+	session    core.Session
+	prompts    []core.PromptHit
+	days       dayBuckets
+	lastStatus string
+	lines      int
+	skipped    int
+	stamp      fileStamp
 }
 
 func scanJSONL(path string, fn func(wireLine)) (os.FileInfo, int, int, error) {
@@ -113,6 +114,7 @@ func parseTranscript(id, path string) (parsedTranscript, error) {
 		firstPrompt   string
 		lastPrompt    string
 		lastModel     string
+		lastStatus    string
 		turns         int
 		messages      int
 		toolCalls     int
@@ -126,6 +128,9 @@ func parseTranscript(id, path string) (parsedTranscript, error) {
 	days := dayBuckets{}
 
 	info, lines, skipped, err := scanJSONL(path, func(l wireLine) {
+		if l.Status != "" {
+			lastStatus = l.Status
+		}
 		ts := parseTime(l.CreatedAt)
 		if !ts.IsZero() {
 			if startedAt.IsZero() || ts.Before(startedAt) {
@@ -248,12 +253,13 @@ func parseTranscript(id, path string) (parsedTranscript, error) {
 		Recent:        filteredRecent,
 	}
 	return parsedTranscript{
-		session: sess,
-		prompts: prompts,
-		days:    days,
-		lines:   lines,
-		skipped: skipped,
-		stamp:   stampOf(info),
+		session:    sess,
+		prompts:    prompts,
+		days:       days,
+		lastStatus: lastStatus,
+		lines:      lines,
+		skipped:    skipped,
+		stamp:      stampOf(info),
 	}, nil
 }
 

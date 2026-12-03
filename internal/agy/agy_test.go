@@ -904,3 +904,237 @@ func TestScanJSONLBoundsAndParseEntriesLimit(t *testing.T) {
 		}
 	}
 }
+
+type fakeProcessFinder struct {
+	mu   sync.Mutex
+	proc agyProcess
+	ok   bool
+}
+
+func (f *fakeProcessFinder) set(proc agyProcess, ok bool) {
+	f.mu.Lock()
+	f.proc = proc
+	f.ok = ok
+	f.mu.Unlock()
+}
+
+func (f *fakeProcessFinder) Find() (agyProcess, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.proc, f.ok
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	c.now = t
+	c.mu.Unlock()
+}
+
+func TestLiveSessionDetection(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("states with active process and without process", func(t *testing.T) {
+		dir := t.TempDir()
+		// 1. RUNNING step (within runningWindow, even older than liveWindow, and followed by empty-status line) -> StatusBusy when process is active.
+		writeTranscript(t, dir, "running-old",
+			mustJSON(t, map[string]any{
+				"source":     "USER_EXPLICIT",
+				"type":       "USER_INPUT",
+				"created_at": base.Add(-10 * time.Minute).Format(time.RFC3339),
+				"status":     "DONE",
+				"content":    "do work",
+			}),
+			mustJSON(t, map[string]any{
+				"source":     "MODEL",
+				"type":       "PLANNER_RESPONSE",
+				"created_at": base.Add(-8 * time.Minute).Format(time.RFC3339),
+				"status":     "RUNNING",
+				"content":    "working",
+			}),
+			mustJSON(t, map[string]any{
+				"source":  "SYSTEM",
+				"type":    "SYSTEM_MESSAGE",
+				"content": "trailing metadata without status",
+			}),
+		)
+		// 1b. Stale crashed RUNNING step older than runningWindow (> 30m) -> Live == nil (StatusEnded).
+		writeTranscript(t, dir, "running-stale",
+			mustJSON(t, map[string]any{
+				"source":     "MODEL",
+				"type":       "PLANNER_RESPONSE",
+				"created_at": base.Add(-35 * time.Minute).Format(time.RFC3339),
+				"status":     "RUNNING",
+				"content":    "crashed mid-turn",
+			}),
+		)
+		// 2. Recent DONE step within busyWindow (<= 15s) -> StatusBusy.
+		writeTranscript(t, dir, "recent-done",
+			mustJSON(t, map[string]any{
+				"source":     "MODEL",
+				"type":       "PLANNER_RESPONSE",
+				"created_at": base.Add(-10 * time.Second).Format(time.RFC3339),
+				"status":     "DONE",
+				"content":    "just finished",
+			}),
+		)
+		// 3. DONE step between busyWindow (15s) and liveWindow (5m) -> StatusIdle.
+		writeTranscript(t, dir, "idle-done",
+			mustJSON(t, map[string]any{
+				"source":     "MODEL",
+				"type":       "PLANNER_RESPONSE",
+				"created_at": base.Add(-2 * time.Minute).Format(time.RFC3339),
+				"status":     "DONE",
+				"content":    "waiting",
+			}),
+		)
+		// 4. Stale DONE step older than liveWindow (> 5m) -> Live == nil (StatusEnded).
+		writeTranscript(t, dir, "stale-done",
+			mustJSON(t, map[string]any{
+				"source":     "MODEL",
+				"type":       "PLANNER_RESPONSE",
+				"created_at": base.Add(-6 * time.Minute).Format(time.RFC3339),
+				"status":     "DONE",
+				"content":    "old",
+			}),
+		)
+
+		procs := &fakeProcessFinder{proc: agyProcess{PID: 4242, Name: "agy"}, ok: true}
+		clock := &fakeClock{now: base}
+		s, err := newStore(Options{AgyDir: dir}, tuning{
+			noWatch: true,
+			poll:    time.Hour,
+			procs:   procs,
+			now:     clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("newStore: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		waitReady(t, s)
+
+		got, ok := s.Session("running-old")
+		if !ok || got.Live == nil || got.Status() != core.StatusBusy || got.Live.PID != 4242 || got.Live.Name != "agy" || got.Live.Kind != "interactive" {
+			t.Fatalf("running-old = %+v (ok=%v), want Busy live PID 4242", got.Live, ok)
+		}
+		if !got.Live.StartedAt.Equal(base.Add(-10*time.Minute)) || !got.Live.StatusSince.Equal(base.Add(-8*time.Minute)) {
+			t.Errorf("running-old timestamps = %+v", got.Live)
+		}
+
+		// Mutating returned Live snapshot must not mutate store state.
+		got.Live.Status = core.StatusEnded
+		got.Live.PID = 1
+		fresh, _ := s.Session("running-old")
+		if fresh.Live.Status != core.StatusBusy || fresh.Live.PID != 4242 {
+			t.Fatalf("store mutated through Live snapshot: %+v", fresh.Live)
+		}
+
+		if got, ok := s.Session("running-stale"); !ok || got.Live != nil || got.Status() != core.StatusEnded {
+			t.Fatalf("running-stale = %+v (ok=%v), want Live == nil", got.Live, ok)
+		}
+		if got, ok := s.Session("recent-done"); !ok || got.Live == nil || got.Status() != core.StatusBusy {
+			t.Fatalf("recent-done = %+v (ok=%v), want StatusBusy", got.Live, ok)
+		}
+		if got, ok := s.Session("idle-done"); !ok || got.Live == nil || got.Status() != core.StatusIdle {
+			t.Fatalf("idle-done = %+v (ok=%v), want StatusIdle", got.Live, ok)
+		}
+		if got, ok := s.Session("stale-done"); !ok || got.Live != nil || got.Status() != core.StatusEnded {
+			t.Fatalf("stale-done = %+v (ok=%v), want Live == nil", got.Live, ok)
+		}
+
+		// With no agy process running, even recent/RUNNING sessions must have Live == nil.
+		events, cancel := s.Subscribe()
+		defer cancel()
+		procs.set(agyProcess{}, false)
+		select {
+		case s.kick <- struct{}{}:
+		default:
+		}
+		select {
+		case ev := <-events:
+			if ev.Kind != core.SessionsChanged {
+				t.Fatalf("expected SessionsChanged, got %+v", ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SessionsChanged after process exit")
+		}
+		for _, id := range []string{"running-old", "recent-done", "idle-done", "stale-done"} {
+			if got, ok := s.Session(id); !ok || got.Live != nil || got.Status() != core.StatusEnded {
+				t.Errorf("%s without process: Live = %+v (ok=%v), want nil", id, got.Live, ok)
+			}
+		}
+	})
+
+	t.Run("transitions and process exit publish SessionsChanged on poll", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTranscript(t, dir, "live-trans",
+			mustJSON(t, map[string]any{
+				"source":     "MODEL",
+				"type":       "PLANNER_RESPONSE",
+				"created_at": base.Format(time.RFC3339),
+				"status":     "DONE",
+				"content":    "hi",
+			}),
+		)
+
+		procs := &fakeProcessFinder{proc: agyProcess{PID: 777, Name: "agy"}, ok: true}
+		clock := &fakeClock{now: base.Add(5 * time.Second)}
+		s, err := newStore(Options{AgyDir: dir}, tuning{
+			noWatch: true,
+			poll:    20 * time.Millisecond,
+			procs:   procs,
+			now:     clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("newStore: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		waitReady(t, s)
+
+		if got, _ := s.Session("live-trans"); got.Status() != core.StatusBusy {
+			t.Fatalf("initial status = %s, want busy", got.Status())
+		}
+
+		events, cancel := s.Subscribe()
+		defer cancel()
+
+		waitStatus := func(want core.Status) {
+			t.Helper()
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case ev := <-events:
+					if ev.Kind == core.EntriesChanged {
+						t.Fatalf("unexpected EntriesChanged event when transcript did not change: %+v", ev)
+					}
+					if ev.Kind == core.SessionsChanged && ev.SessionID == "live-trans" {
+						if got, ok := s.Session("live-trans"); ok && got.Status() == want {
+							return
+						}
+					}
+				case <-deadline:
+					got, _ := s.Session("live-trans")
+					t.Fatalf("timed out waiting for status %s (current=%s, live=%+v)", want, got.Status(), got.Live)
+				}
+			}
+		}
+
+		// Busy -> Idle via clock advancing past busyWindow without transcript edits.
+		clock.Set(base.Add(30 * time.Second))
+		waitStatus(core.StatusIdle)
+
+		// Idle -> Ended when agy process exits without transcript edits.
+		procs.set(agyProcess{}, false)
+		waitStatus(core.StatusEnded)
+	})
+}

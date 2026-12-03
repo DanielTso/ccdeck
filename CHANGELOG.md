@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- Live session detection for Antigravity CLI (`agy`) on Linux (`internal/agy/proc_linux.go`): active `agy` sessions appear in `2 Live` and `ccdeck list --live` with `busy` and `idle` transitions derived from `/proc` (UID-checked, non-zombie) and transcript `status`/activity windows.
+- Built-in `ccdeck update` subcommand (`cmd/update.go`) supporting `--check` and `--version`, HTTPS-only requests and redirects, SHA-256 verification against `checksums.txt`, bounded regular-file extraction, and atomic self-replacement.
+- One-line POSIX `install.sh` installer and updater for Linux and macOS (`--proto '=https' --proto-redir '=https' --tlsv1.2`, strict tag validation, SHA-256 verification, and atomic install).
+
 ## [0.2.1] - 2026-12-02
 
 ### Documentation
