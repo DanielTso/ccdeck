@@ -567,3 +567,358 @@ func TestAgyResume(t *testing.T) {
 		}
 	})
 }
+
+func TestModeTabAndAutoNativeTabs(t *testing.T) {
+	dir := t.TempDir()
+	const claude = "/usr/local/bin/claude"
+	const tmux = "/usr/bin/tmux"
+	const wt = "/mnt/c/Windows/wt.exe"
+	const wsl = "/mnt/c/Windows/wsl.exe"
+	const wezterm = "/usr/bin/wezterm"
+	const kitty = "/usr/bin/kitty"
+	const gnomeTerm = "/usr/bin/gnome-terminal"
+	const konsole = "/usr/bin/konsole"
+	const xfceTerm = "/usr/bin/xfce4-terminal"
+	const envBin = "/usr/bin/env"
+
+	tests := []struct {
+		name      string
+		env       map[string]string
+		extraBins map[string]string
+		claudeDir string
+		wantArgs  []string
+	}{
+		{
+			name:     "tmux",
+			env:      inTmux,
+			wantArgs: []string{tmux, "new-window", "-c", dir, claude, "--resume", "s1"},
+		},
+		{
+			name:      "windows terminal with distro",
+			env:       map[string]string{"WT_SESSION": "1", "WSL_DISTRO_NAME": "Ubuntu-24.04"},
+			extraBins: map[string]string{"wt.exe": wt, "wsl.exe": wsl},
+			wantArgs:  []string{wt, "-w", "0", "new-tab", "--", wsl, "-d", "Ubuntu-24.04", "--cd", dir, "--exec", claude, "--resume", "s1"},
+		},
+		{
+			name:      "windows terminal without distro and with claudeDir",
+			env:       map[string]string{"WT_SESSION": "1"},
+			extraBins: map[string]string{"wt.exe": wt, "wsl.exe": wsl},
+			claudeDir: "/srv/claude",
+			wantArgs:  []string{wt, "-w", "0", "new-tab", "--", wsl, "--cd", dir, "--exec", "/usr/bin/env", "CLAUDE_CONFIG_DIR=/srv/claude", claude, "--resume", "s1"},
+		},
+		{
+			name:      "windows terminal with env on LookPath and semicolon in claudeDir",
+			env:       map[string]string{"WT_SESSION": "1"},
+			extraBins: map[string]string{"wt.exe": wt, "wsl.exe": wsl, "env": "/bin/env"},
+			claudeDir: "/srv/claude;split-pane",
+			wantArgs:  []string{wt, "-w", "0", "new-tab", "--", wsl, "--cd", dir, "--exec", "/bin/env", `CLAUDE_CONFIG_DIR=/srv/claude\;split-pane`, claude, "--resume", "s1"},
+		},
+		{
+			name:      "wezterm without env on LookPath falls back to /usr/bin/env",
+			env:       map[string]string{"WEZTERM_PANE": "0"},
+			extraBins: map[string]string{"wezterm": wezterm},
+			claudeDir: "/srv/claude",
+			wantArgs:  []string{wezterm, "cli", "spawn", "--cwd", dir, "--", "/usr/bin/env", "CLAUDE_CONFIG_DIR=/srv/claude", claude, "--resume", "s1"},
+		},
+		{
+			name:      "wezterm with env on LookPath",
+			env:       map[string]string{"WEZTERM_PANE": "0"},
+			extraBins: map[string]string{"wezterm": wezterm, "env": "/bin/env"},
+			claudeDir: "/srv/claude",
+			wantArgs:  []string{wezterm, "cli", "spawn", "--cwd", dir, "--", "/bin/env", "CLAUDE_CONFIG_DIR=/srv/claude", claude, "--resume", "s1"},
+		},
+		{
+			name:      "kitty",
+			env:       map[string]string{"KITTY_LISTEN_ON": "unix:/tmp/kitty"},
+			extraBins: map[string]string{"kitty": kitty},
+			claudeDir: "/srv/claude",
+			wantArgs:  []string{kitty, "@", "launch", "--type=tab", "--cwd=" + dir, "--env", "CLAUDE_CONFIG_DIR=/srv/claude", claude, "--resume", "s1"},
+		},
+		{
+			name:      "gnome-terminal on DISPLAY",
+			env:       map[string]string{"DISPLAY": ":0"},
+			extraBins: map[string]string{"gnome-terminal": gnomeTerm, "env": envBin},
+			claudeDir: "/srv/claude",
+			wantArgs:  []string{gnomeTerm, "--tab", "--working-directory=" + dir, "--", envBin, "CLAUDE_CONFIG_DIR=/srv/claude", claude, "--resume", "s1"},
+		},
+		{
+			name:      "konsole on WAYLAND_DISPLAY",
+			env:       map[string]string{"WAYLAND_DISPLAY": "wayland-0"},
+			extraBins: map[string]string{"konsole": konsole},
+			wantArgs:  []string{konsole, "--new-tab", "--workdir", dir, "-e", claude, "--resume", "s1"},
+		},
+		{
+			name:      "xfce4-terminal",
+			env:       map[string]string{"DISPLAY": ":0"},
+			extraBins: map[string]string{"xfce4-terminal": xfceTerm, "env": envBin},
+			claudeDir: "/srv/claude",
+			wantArgs:  []string{xfceTerm, "--tab", "--working-directory=" + dir, "-x", envBin, "CLAUDE_CONFIG_DIR=/srv/claude", claude, "--resume", "s1"},
+		},
+		{
+			name:      "wt missing wsl.exe falls through to wezterm",
+			env:       map[string]string{"WT_SESSION": "1", "WEZTERM_PANE": "0"},
+			extraBins: map[string]string{"wt.exe": wt, "wezterm": wezterm},
+			wantArgs:  []string{wezterm, "cli", "spawn", "--cwd", dir, "--", claude, "--resume", "s1"},
+		},
+	}
+
+	for _, tt := range tests {
+		for _, mode := range []Mode{ModeTab, ModeAuto} {
+			t.Run(string(mode)+"/"+tt.name, func(t *testing.T) {
+				r := newFakeRunner()
+				for k, v := range tt.extraBins {
+					r.bins[k] = v
+				}
+				l := New(Options{
+					Mode:      mode,
+					Runner:    r,
+					Getenv:    env(tt.env),
+					ClaudeDir: tt.claudeDir,
+				})
+				got, err := l.Resume(core.Session{ID: "s1", ProjectDir: dir}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !got.Detached {
+					t.Error("expected Detached=true")
+				}
+				if got.Cmd.Dir != "" {
+					t.Errorf("dir = %q, want empty for detached tab command", got.Cmd.Dir)
+				}
+				if !reflect.DeepEqual(got.Cmd.Args, tt.wantArgs) {
+					t.Errorf("args = %q\nwant   %q", got.Cmd.Args, tt.wantArgs)
+				}
+			})
+		}
+	}
+}
+
+func TestModeTabUnsupportedAndAutoFallback(t *testing.T) {
+	dir := t.TempDir()
+	tests := []struct {
+		name      string
+		env       map[string]string
+		extraBins map[string]string
+	}{
+		{name: "no terminal env", env: noTmux},
+		{name: "WT_SESSION without wt.exe", env: map[string]string{"WT_SESSION": "1"}},
+		{name: "WEZTERM_PANE without wezterm", env: map[string]string{"WEZTERM_PANE": "1"}},
+		{name: "KITTY_LISTEN_ON without kitty", env: map[string]string{"KITTY_LISTEN_ON": "unix:/tmp/k"}},
+		{name: "DISPLAY without gui terminal", env: map[string]string{"DISPLAY": ":0"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newFakeRunner()
+			for k, v := range tt.extraBins {
+				r.bins[k] = v
+			}
+
+			lTab := New(Options{Mode: ModeTab, Runner: r, Getenv: env(tt.env)})
+			_, err := lTab.Resume(core.Session{ID: "s1", ProjectDir: dir}, false)
+			if !errors.Is(err, ErrTabUnsupported) {
+				t.Fatalf("ModeTab err = %v, want ErrTabUnsupported", err)
+			}
+
+			lAuto := New(Options{Mode: ModeAuto, Runner: r, Getenv: env(tt.env)})
+			got, err := lAuto.Resume(core.Session{ID: "s1", ProjectDir: dir}, false)
+			if err != nil {
+				t.Fatalf("ModeAuto fallback err = %v", err)
+			}
+			if got.Detached {
+				t.Error("ModeAuto fallback should suspend (Detached=false)")
+			}
+			if got.Cmd.Dir != dir {
+				t.Errorf("dir = %q, want %q", got.Cmd.Dir, dir)
+			}
+		})
+	}
+}
+
+func TestMetacharactersInProjectDirStayLiteral(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "my project; rm -rf /")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const claude = "/usr/local/bin/claude"
+
+	tests := []struct {
+		name      string
+		env       map[string]string
+		extraBins map[string]string
+		wantArgs  []string
+	}{
+		{
+			name:      "windows terminal",
+			env:       map[string]string{"WT_SESSION": "1", "WSL_DISTRO_NAME": "Ubuntu"},
+			extraBins: map[string]string{"wt.exe": "/mnt/c/wt.exe", "wsl.exe": "/mnt/c/wsl.exe"},
+			wantArgs:  []string{"/mnt/c/wt.exe", "-w", "0", "new-tab", "--", "/mnt/c/wsl.exe", "-d", "Ubuntu", "--cd", strings.ReplaceAll(dir, ";", `\;`), "--exec", claude},
+		},
+		{
+			name:      "wezterm",
+			env:       map[string]string{"WEZTERM_PANE": "1"},
+			extraBins: map[string]string{"wezterm": "/usr/bin/wezterm"},
+			wantArgs:  []string{"/usr/bin/wezterm", "cli", "spawn", "--cwd", dir, "--", claude},
+		},
+		{
+			name:      "kitty",
+			env:       map[string]string{"KITTY_LISTEN_ON": "unix:/tmp/k"},
+			extraBins: map[string]string{"kitty": "/usr/bin/kitty"},
+			wantArgs:  []string{"/usr/bin/kitty", "@", "launch", "--type=tab", "--cwd=" + dir, claude},
+		},
+		{
+			name:      "gnome-terminal",
+			env:       map[string]string{"DISPLAY": ":0"},
+			extraBins: map[string]string{"gnome-terminal": "/usr/bin/gnome-terminal"},
+			wantArgs:  []string{"/usr/bin/gnome-terminal", "--tab", "--working-directory=" + dir, "--", claude},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newFakeRunner()
+			for k, v := range tt.extraBins {
+				r.bins[k] = v
+			}
+			l := New(Options{Mode: ModeTab, Runner: r, Getenv: env(tt.env)})
+			got, err := l.New(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Cmd.Args, tt.wantArgs) {
+				t.Errorf("args = %q\nwant   %q", got.Cmd.Args, tt.wantArgs)
+			}
+			for _, arg := range got.Cmd.Args {
+				if arg == "sh" || arg == "-c" {
+					t.Errorf("unexpected shell invocation in args %q", got.Cmd.Args)
+				}
+			}
+			if tt.name == "windows terminal" {
+				wslIdx := -1
+				hasExec := false
+				for i, arg := range got.Cmd.Args[1:] {
+					if strings.Contains(strings.ReplaceAll(arg, `\;`, ""), ";") {
+						t.Errorf("unescaped semicolon in wt.exe arg %q", arg)
+					}
+					if arg == "/mnt/c/wsl.exe" {
+						wslIdx = i + 1
+					}
+					if wslIdx >= 0 && i+1 > wslIdx && arg == "--" {
+						t.Errorf("unexpected trailing -- on wsl.exe in args %q", got.Cmd.Args)
+					}
+					if arg == "--exec" {
+						hasExec = true
+					}
+				}
+				if !hasExec {
+					t.Errorf("expected --exec for wsl.exe in args %q", got.Cmd.Args)
+				}
+			}
+		})
+	}
+}
+
+func TestDetectTabTarget(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+		bins []string
+		want string
+	}{
+		{"empty", noTmux, []string{"tmux", "wezterm", "kitty"}, ""},
+		{"tmux", inTmux, []string{"tmux"}, "tmux window"},
+		{"tmux env without binary falls through", map[string]string{"TMUX": "1", "WEZTERM_PANE": "1"}, []string{"wezterm"}, "WezTerm tab"},
+		{"windows terminal", map[string]string{"WT_SESSION": "1"}, []string{"wt.exe", "wsl.exe"}, "Windows Terminal tab"},
+		{"wezterm", map[string]string{"WEZTERM_PANE": "1"}, []string{"wezterm"}, "WezTerm tab"},
+		{"kitty", map[string]string{"KITTY_LISTEN_ON": "unix:/tmp/k"}, []string{"kitty"}, "Kitty tab"},
+		{"gnome-terminal", map[string]string{"DISPLAY": ":0"}, []string{"gnome-terminal", "konsole"}, "gnome-terminal tab"},
+		{"konsole", map[string]string{"WAYLAND_DISPLAY": "w-0"}, []string{"konsole", "xfce4-terminal"}, "konsole tab"},
+		{"xfce4-terminal", map[string]string{"DISPLAY": ":0"}, []string{"xfce4-terminal"}, "xfce4-terminal tab"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fakeRunner{bins: map[string]string{}}
+			for _, b := range tt.bins {
+				r.bins[b] = "/usr/bin/" + b
+			}
+			l := New(Options{Runner: r, Getenv: env(tt.env)})
+			if got := l.DetectTabTarget(); got != tt.want {
+				t.Errorf("DetectTabTarget() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewFallbackAndNewForSource(t *testing.T) {
+	dir := t.TempDir()
+	const claude = "/usr/local/bin/claude"
+	const agy = "/usr/local/bin/agy"
+
+	t.Run("New falls back to agy when claude is missing", func(t *testing.T) {
+		r := newFakeRunner()
+		delete(r.bins, "claude")
+		environ := func() []string { return []string{"HOME=/home/u"} }
+		l := New(Options{Mode: ModeSuspend, Runner: r, Getenv: env(noTmux), AgyDir: "/srv/agy", Environ: environ})
+		got, err := l.New(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Cmd.Args, []string{agy}) {
+			t.Errorf("args = %q, want [%q]", got.Cmd.Args, agy)
+		}
+		wantEnv := []string{"HOME=/home/u", "ANTIGRAVITY_CLI_DIR=/srv/agy"}
+		if !reflect.DeepEqual(got.Cmd.Env, wantEnv) {
+			t.Errorf("env = %q, want %q", got.Cmd.Env, wantEnv)
+		}
+	})
+
+	t.Run("New prefers claude when both exist", func(t *testing.T) {
+		l := New(Options{Mode: ModeSuspend, Runner: newFakeRunner(), Getenv: env(noTmux)})
+		got, err := l.New(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Cmd.Args, []string{claude}) {
+			t.Errorf("args = %q, want [%q]", got.Cmd.Args, claude)
+		}
+	})
+
+	t.Run("NewForSource launches agy", func(t *testing.T) {
+		environ := func() []string { return []string{"HOME=/home/u"} }
+		l := New(Options{Mode: ModeSuspend, Runner: newFakeRunner(), Getenv: env(noTmux), AgyDir: "/srv/agy", Environ: environ})
+		got, err := l.NewForSource(dir, "agy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Cmd.Args, []string{agy}) {
+			t.Errorf("args = %q, want [%q]", got.Cmd.Args, agy)
+		}
+		wantEnv := []string{"HOME=/home/u", "ANTIGRAVITY_CLI_DIR=/srv/agy"}
+		if !reflect.DeepEqual(got.Cmd.Env, wantEnv) {
+			t.Errorf("env = %q, want %q", got.Cmd.Env, wantEnv)
+		}
+	})
+
+	t.Run("NewForSource launches claude for claude or empty source", func(t *testing.T) {
+		l := New(Options{Mode: ModeSuspend, Runner: newFakeRunner(), Getenv: env(noTmux)})
+		for _, src := range []string{"claude", ""} {
+			got, err := l.NewForSource(dir, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Cmd.Args, []string{claude}) {
+				t.Errorf("source=%q: args = %q, want [%q]", src, got.Cmd.Args, claude)
+			}
+		}
+	})
+
+	t.Run("NewForSource returns ErrAgyNotFound when agy missing", func(t *testing.T) {
+		r := newFakeRunner()
+		delete(r.bins, "agy")
+		l := New(Options{Mode: ModeSuspend, Runner: r, Getenv: env(noTmux)})
+		_, err := l.NewForSource(dir, "agy")
+		if !errors.Is(err, ErrAgyNotFound) {
+			t.Fatalf("err = %v, want ErrAgyNotFound", err)
+		}
+	})
+}

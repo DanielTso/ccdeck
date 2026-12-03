@@ -93,6 +93,10 @@ func (a *Accumulator) Session(in SessionInput) core.Session {
 	var regName string
 	if r := in.Registration; r != nil {
 		live := r.Live
+		if live.Resources != nil {
+			res := *live.Resources
+			live.Resources = &res
+		}
 		s.Live = &live
 		regName = live.Name
 		s.ProjectDir = orElse(s.ProjectDir, r.CWD)

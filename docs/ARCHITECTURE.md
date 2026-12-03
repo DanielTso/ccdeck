@@ -18,9 +18,11 @@ Module `github.com/DanielTso/ccdeck`, binary `ccdeck`, Go 1.27.4 or newer, Linux
    for), model, how full the context window is, tokens, cost, burn rate.
    Plus totals per day.
 3. **Multi-session view.** A grid of panes, each following one live session's
-   conversation as it happens, with quick switching and a jump to the session.
-4. **Custom look and layout.** Themes, layout settings and key bindings, all
-   overridable from a config file.
+   conversation as it happens, with quick switching, layout presets, pinning,
+   live resource metrics, and a jump to the session.
+4. **Custom look and layout.** Themes, per-pane colours, typography presets,
+   status-line toggles, layout settings, and key bindings, all configurable in
+   `config.toml` or interactively in the Settings overlay.
 
 Non-goals for now: sending prompts into a session, approving permissions,
 embedding a terminal emulator, background network access, and changing Claude Code's
@@ -36,7 +38,8 @@ Only the explicit `ccdeck update` subcommand makes network requests.
   (`Lstat` / `Type().IsRegular()`) before opening untrusted paths (avoiding FIFO
   hangs and symlink escapes) and bound file and line reads.
 - **No shell interpolation in launcher commands.** Commands in `internal/launch`
-  use direct argument vectors (`exec.Command` / tmux 3.0+ argv), never `sh -c`.
+  (including tmux 3.0+ argv and native terminal tab launchers) use direct
+  argument vectors (`exec.Command`), never `sh -c`.
 - **Never open `sessions/*.key`** (they hold a peer secret) and never touch the
   sockets under `/run/user/*/cc-socks`.
 - **Never surface `attachment`, `api-request`, `api-request-blob`,
@@ -49,9 +52,10 @@ Only the explicit `ccdeck update` subcommand makes network requests.
   verification against `checksums.txt`).
 - **The cache holds derived numbers only**, never conversation text, and is
   written with mode 0600 (directory 0700) under `$XDG_CACHE_HOME/ccdeck`
-  (default `~/.cache/ccdeck`). The only other thing ccdeck writes is the
-  status-line meter's state, numbers only, under `$XDG_STATE_HOME/ccdeck`; see
-  "Status-line meter".
+  (default `~/.cache/ccdeck`). The status-line meter writes numbers only under
+  `$XDG_STATE_HOME/ccdeck`; see "Status-line meter". Config writes happen only
+  when the user explicitly presses `s` in the Settings overlay (`config.Save`
+  to `$XDG_CONFIG_HOME/ccdeck/config.toml`, mode 0600, atomic temp-file rename).
 - **The on-disk formats are undocumented and will change.** Decode tolerantly:
   unknown line types and unknown fields are ignored, a malformed line is
   skipped and counted, and nothing panics on surprising input.
@@ -61,20 +65,26 @@ Only the explicit `ccdeck update` subcommand makes network requests.
 
 ```
 main.go              thin: calls cmd.Execute
-cmd/                 cobra commands: root (the TUI), list, show, doctor, statusline,
-                     update, version; completion is cobra's own
-internal/core/       FROZEN contract: Session (with Source and Meter), Entry, Store,
-                     Launcher. Stdlib only.
-internal/claude/     parsers for everything under ~/.claude. No UI imports.
-internal/agy/        independent read-only parser, watcher and core.Store over
-                     ~/.gemini/antigravity-cli. Imports core and fsnotify only.
+cmd/                 cobra commands: root (the TUI), list, show (--json / --markdown),
+                     doctor, statusline, update, version, completion
+internal/core/       FROZEN contract: Session (with Source, Meter, Live.Resources),
+                     Entry, Store, Launcher. Stdlib only.
+internal/claude/     parsers and OS process-tree resource sampler (resources*.go)
+                     for everything under ~/.claude. No UI imports.
+internal/agy/        independent read-only parser, watcher, context-window catalog
+                     (models.go), OS process/resource samplers (proc_*.go,
+                     resources*.go), and core.Store over ~/.gemini/antigravity-cli.
+                     Imports core and fsnotify only.
 internal/meter/      status-line meter: input decoding, state files. Imports core only.
 internal/index/      Claude Code core.Store (scan, cache, watch, live updates)
                      plus ReadyStore and MultiStore (multi.go).
 internal/demo/       core.Store with synthetic, moving data (ccdeck --demo, tests)
-internal/config/     config file: theme, layout, keys, resume mode/binaries, prices
-internal/launch/     core.Launcher implementation: suspend-and-exec, tmux
-internal/tui/        Bubble Tea v2 application
+internal/config/     config file: theme, layout, typography, status_line, keys,
+                     resume mode/binaries, prices, and atomic Save (save.go)
+internal/launch/     core.Launcher implementation: suspend-and-exec, tmux, and
+                     native terminal tab spawners
+internal/tui/        Bubble Tea v2 application (app.go, doc_tab.go, markdown.go,
+                     typography.go, statusline_bar.go, settings_overlay.go, …)
 ```
 
 Dependency direction, strictly: `core` ← `claude` ← `index`; `core` ← `agy`;
@@ -265,13 +275,15 @@ at least one root stays top-level). `ProjectDir` comes from the first `file://`
 entry in `workspaceUris`, falling back to paths extracted from `tool_calls`
 (preferring paths outside `/.gemini/`).
 
-On Linux, `internal/agy/proc_linux.go` checks `/proc` for a live, non-zombie
-`agy` process owned by the current effective UID; when one exists, sessions with
-trailing `status == "RUNNING"` within 30 minutes (`StatusBusy`) or `LastActivity`
-within 5 minutes (`StatusIdle`, or `StatusBusy` within 15 seconds) populate
-`Session.Live`. Non-Linux builds (`proc_other.go`) keep `Session.Live` as
-`nil`. Antigravity CLI exposes no account rate-limit windows (`Limits` returns
-empty).
+On Linux (`internal/agy/proc_linux.go`) and macOS (`internal/agy/proc_darwin.go`
+via `ps -xo pid=,state=,comm=`), ccdeck checks for a live, non-zombie `agy`
+process; when one exists, sessions with trailing `status == "RUNNING"` within
+30 minutes (`StatusBusy`) or `LastActivity` within 5 minutes (`StatusIdle`, or
+`StatusBusy` within 15 seconds) populate `Session.Live`. Other builds
+(`proc_other.go`) keep `Session.Live` as `nil`. Context-window sizes for common
+Gemini and Claude models are matched by prefix in `internal/agy/models.go`
+(1,048,576 tokens for Gemini models; 200,000 tokens for Claude models).
+Antigravity CLI exposes no account rate-limit windows (`Limits` returns empty).
 
 ## Cost
 
@@ -326,6 +338,10 @@ watching. Roughly:
   (`ContextAt`), which the meter's override rule compares against.
 - `Conversation` — the other `Sink`: lines into `[]core.Entry`.
 - `ReadRegistry` — registry files → live info, with the liveness check.
+- `SystemResourceSampler` (`resources.go`, `resources_linux.go`,
+  `resources_darwin.go`, `resources_other.go`) — read-only OS process-tree
+  sampler (`core.Resources`: CPU %, RSS bytes, process count) reading `/proc` on
+  Linux and `ps` on macOS.
 - `ReadHistory`, `ReadCatalog` (`Window` ignores a tier suffix), and
   `ReadPrices(configFile) (Prices, Thresholds, error)`: tier rates under
   suffixed keys, and the long-prompt thresholds.
@@ -388,20 +404,25 @@ directory.
 
 Independent read-only `core.Store` + `Ready()` implementation over
 `~/.gemini/antigravity-cli` (`paths.go`, `parse.go`, `wire.go`, `store.go`,
-`events.go`, `days.go`, `proc.go`, `proc_linux.go`, `proc_other.go`). Imports
-only the standard library, `fsnotify`, and `internal/core`; it never imports
-`internal/claude` or `internal/index`.
+`events.go`, `days.go`, `models.go`, `proc.go`, `proc_linux.go`,
+`proc_darwin.go`, `proc_other.go`, `resources.go`, `resources_linux.go`,
+`resources_darwin.go`, `resources_other.go`). Imports only the standard
+library, `fsnotify`, and `internal/core`; it never imports `internal/claude` or
+`internal/index`.
 
 - **Start-up and caching:** scans `brain/` transcripts (reusing in-memory parsed
   state when path, size and mtime match) and subagent metadata, resolves and
-  folds subagent trees into their parent sessions (`Source: "agy"`), estimates
-  cost from `[prices]` (`CostEstimated` or `CostNone`), and closes `Ready`.
+  folds subagent trees into their parent sessions (`Source: "agy"`), resolves
+  model context windows (`models.go`), estimates cost from `[prices]`
+  (`CostEstimated` or `CostNone`), and closes `Ready`.
 - **Watching and live detection:** `fsnotify` on the Antigravity CLI directory,
   `brain/`, and each conversation's `.system_generated/logs` and
   `.system_generated/subagents` directories (50 ms debounce), backed by a
-  2-second polling fallback that also refreshes Linux `agy` process liveness
-  (`proc_linux.go`) and `busy`/`idle`/`ended` transitions. `events.go` delivers
-  buffered, coalesced, non-blocking `core.Event` updates.
+  2-second polling fallback that also refreshes Linux/macOS `agy` process
+  liveness (`proc_linux.go`, `proc_darwin.go`), OS process-tree CPU/RSS metrics
+  (`resources_linux.go`, `resources_darwin.go`), and `busy`/`idle`/`ended`
+  transitions. `events.go` delivers buffered, coalesced, non-blocking
+  `core.Event` updates.
 - **Entries & Daily:** `Entries` parses the transcript on demand; `Daily`
   aggregates 15-minute local-day usage buckets (`days.go`); `Limits` returns
   `nil, time.Time{}`.
@@ -421,13 +442,19 @@ Implements `core.Launcher`. Resume dispatches on `Session.Source`: Claude
 sessions run `claude --resume <id>` (plus `--fork-session` to fork), while
 `agy` sessions (`s.Source == "agy"`) run `agy --resume <id>` and refuse forking
 with `ErrUnsupportedFork`. Both run with the working directory set to
-`Session.ProjectDir`. `New` runs `claude` in a directory.
+`Session.ProjectDir`. `New` runs `claude` in a directory and falls back to
+`agy` when `claude` is not found on `PATH`.
 
 Modes (`[resume] mode` in config): `suspend` returns a non-detached launch, and
 the UI hands over the terminal with `tea.ExecProcess`; `tmux-window` and
 `tmux-split` return detached `tmux new-window|split-window -c <dir> …`
-launches; `auto` picks `tmux-window` when `$TMUX` is set and `suspend`
-otherwise.
+launches; `tab` opens a `tmux` window inside tmux or a native terminal tab
+(`WT_SESSION` via `wt.exe` + `wsl.exe`, `WEZTERM_PANE` via `wezterm`,
+`KITTY_LISTEN_ON` via `kitty`, or GUI terminals `gnome-terminal`, `konsole`,
+`xfce4-terminal` when `DISPLAY` or `WAYLAND_DISPLAY` is set), failing with
+`ErrTabUnsupported` when none is available; `auto` picks `tmux-window` inside
+tmux, else a native terminal tab when detected, and `suspend` otherwise.
+`DetectTabTarget` reports the detected tab target label for `ccdeck doctor`.
 
 `Focus` works inside tmux only: list panes with their pids
 (`tmux list-panes -a -F …`), find the pane whose process tree contains the
@@ -459,12 +486,35 @@ example.
 theme = "ember"            # a built-in name, or a key under [themes]; unset follows the terminal
 
 [layout]
-preview_ratio = 0.55       # share of width for the preview pane
-live_panes = 4             # panes in the live grid
+preview_ratio = 0.55       # share of width for the preview pane (0.2 to 0.8)
+show_preview = true        # show the preview pane in the Sessions view
+live_panes = 4             # panes in the live grid (1 to 16)
+live_layout = "auto"       # auto | grid | columns | rows | main-side
 group_by_project = false
+pane_color_mode = "palette" # palette | by-source | by-project | uniform
+# pane_colors = ["#ff8800", "#00aaff"]
+
+# [layout.panes.live_1]    # valid slots: list, preview, usage_summary, usage_models, live_1..live_16
+# border = "#ff8800"
+# title = "#ffffff"
+# badge = "240"
+
+[typography]
+glyphs = "unicode"         # unicode | nerd | ascii
+borders = "rounded"        # rounded | sharp | thick | minimal
+density = "compact"        # compact | comfortable
+tab_style = "pill"         # pill | underline | bracket
+italic = true
+markdown = true
+
+[status_line]
+enabled = true
+show_resources = true
+show_burn_rate = true
+show_self_mem = false
 
 [resume]
-mode = "auto"              # auto | suspend | tmux-window | tmux-split
+mode = "auto"              # auto | tab | suspend | tmux-window | tmux-split
 claude = "claude"
 agy = "agy"
 
@@ -472,7 +522,7 @@ agy = "agy"
 quit = ["q", "ctrl+c"]
 
 [themes.mine]              # custom theme: start from a built-in or custom theme
-base = "ember"             # override tokens
+base = "ember"             # override tokens (including pane_1..pane_8)
 accent = "#ff8800"
 
 [prices."claude-opus-5-5"] # dollars per million tokens
@@ -484,14 +534,20 @@ cache_write_1h = 0.0
 ```
 
 A custom theme's `base` is a built-in theme or another custom theme, resolved
-through the chain; unset means `ember`. A chain may hold at most five custom
-themes (itself included). A cycle, a chain that deep, a base that is neither,
-and a custom theme named like a built-in are errors that name the key
+through the chain; unset means `ember`. Custom themes may override the 16
+semantic colour tokens as well as `pane_1`..`pane_8`. A chain may hold at most
+five custom themes (itself included). A cycle, a chain that deep, a base that is
+neither, and a custom theme named like a built-in are errors that name the key
 (`themes.<name>.base`). `config` can check cycles and depth but does not know
 the built-in names, so an unknown base is the UI's error, reported with the
 config key. A `[prices]` model id may end in `+fast`, `+long` or `+fast+long`
 to price that tier (see "Price tiers"); any other `+` suffix is an error, and a
 table replaces the whole price of its key, the fields left out counting as 0.
+
+`config.Save(path, cfg)` (`save.go`) validates `cfg` and writes it atomically as
+TOML (mode 0600 in a 0700 directory, temp file then rename) to
+`$XDG_CONFIG_HOME/ccdeck/config.toml` when triggered by pressing `s` in the
+TUI's `,` Settings overlay.
 
 The package exposes plain structs and knows nothing about Lip Gloss; `cmd`
 translates them into `tui.Options`.
@@ -514,52 +570,82 @@ a `tea.Cmd`.
    ccdeck's estimate or Claude Code's), subagents, and the tail of the
    conversation.
    `enter` resume (or focus when live), `f` fork, `n` new session in that
-   project, `o` open the full transcript, `/` fuzzy filter, `p` prompt search,
-   `s` cycle sort (recent, project, context, cost), `g` group by project,
-   `a` cycle scope (all, live, ended).
+   project, `o` (or double-click) open the full transcript tab, `A` open a
+   subagent transcript tab, `M` open a referenced `.md` file in a Markdown tab,
+   `P` toggle the preview pane, `{`/`}` adjust `preview_ratio`, `/` fuzzy
+   filter, `p` prompt search, `s` cycle sort (recent, project, context, cost),
+   `g` group by project, `a` cycle scope (all, live, ended).
 2. **Live** (`2`): a grid of panes, one per live session, never more panes than
    sessions (`live_panes` wanted, `+`/`-` change it, 1 to 16). A pane keeps its
    session for as long as the session exists, live or ended, so panes never
-   trade places; a live session without a pane takes a free one, else the pane
-   of an ended session (never the focused one), waiting sessions first. Live
-   sessions that still do not fit are listed in a strip under the grid. A
-   smaller window hides panes but never the focused one, and they come back
-   where they were when it grows. Pane header: status badge and how long it has
-   held, title, project, model, context gauge, cost. Body: the conversation
-   tail, following; scrolling a pane (keys or wheel) holds it still until it is
-   back at the bottom. `tab`/`shift+tab` move focus, `z` zooms a pane,
-   `enter` focuses the session (resumes it when ended), `esc` unzooms and then
-   goes back to Sessions. A session that starts waiting for approval must stand
-   out: it gets a pane first, a double border, a `WAITING` badge and what it
-   waits for. With nothing live, one message says so.
+   trade places unless swapped (`<`/`>`) or pinned (`m`); a live session without
+   a pane takes a free one, else the pane of an ended session (never the focused
+   or pinned one), waiting sessions first. Live sessions that still do not fit
+   are listed in a strip under the grid. A smaller window hides panes but never
+   the focused one, and they come back where they were when it grows. Pane
+   header: status badge and how long it has held, title, project, model, context
+   gauge, cost, and live CPU/RSS when available. Body: the conversation tail,
+   following; scrolling a pane (keys or wheel) holds it still until it is back
+   at the bottom. `tab`/`shift+tab` move focus, `z` zooms a pane, `L` cycles
+   `live_layout` (`auto`, `grid`, `columns`, `rows`, `main-side`), `m`
+   pins/unpins the focused session, `<`/`>` swaps panes, `{`/`}` resizes the
+   `main-side` split, double-click opens its transcript tab, `enter` focuses the
+   session (resumes it when ended), `esc` unzooms and then goes back to
+   Sessions. A session that starts waiting for approval must stand out: it gets
+   a pane first, a double border, a `WAITING` badge and what it waits for. With
+   nothing live, one message says so.
 3. **Usage** (`3`): totals for today and the last 7 days, the account's rate
    limits when the meter reports them, a bar per day, a per-model breakdown (a
    price tier is its own row: `opus 5.5 fast`), and a per-session table, live
    sessions first, with context gauges, a burn-rate sparkline built from
    `Session.Recent`, tokens per hour, fresh tokens and cost. Daily figures are
    estimates from tokens, never the reported totals.
-4. **Transcript** (from `o`): full-height scrollable conversation, tool calls
-   and thinking folded to one line (`tab`/`shift+tab` select one, `enter` or
-   `space` unfolds it, `e` all), `/` to search within it with `n`/`N` for the
-   next and previous match, follows when at the bottom.
+4. **Tabs (`4`..`9`): Transcript (`o`, `A`) and Markdown (`M`)** (`app.go`,
+   `transcript.go`, `doc_tab.go`, `markdown.go`): up to 6 non-destructive open
+   tabs (`maxOpenTabs = 6`), selectable via `4`..`9`, `[`/`]`, or clickable
+   header tabs, and closed via `ctrl+w`, `X`, or clicking `×`. Transcript tabs
+   show the full-height scrollable conversation with Markdown rendering
+   (headings, bold, italic, inline code, blockquotes, lists, fenced code
+   blocks), tool calls and thinking folded to one line (`tab`/`shift+tab` select
+   one, `enter` or `space` unfolds it, `e` all), `/` to search within it with
+   `n`/`N` for the next and previous match, and live following at the bottom.
+   Markdown document tabs (`doc_tab.go`) render referenced `.md` files with `/`
+   search and `n`/`N` match navigation.
 
 Global: `?` help overlay: the global and move bindings plus those of the current
 view, as bound now (config overrides included); `?` or `esc` closes it, and `T`
-and `q` still work while it is open. `T` cycles the theme (built-ins first, then
-custom ones, and stops following the terminal background), `q` or `ctrl+c`
-quits (`ctrl+c` even when `quit` is rebound), `esc` goes back: from Transcript
-to where it was opened, from Live and Usage to Sessions, and it clears a
-filter. The terminal title is `ccdeck · N waiting` while any session waits.
-Mouse: wheel scrolls, click selects (a click on a tool call folds it).
+and `q` still work while it is open. `,` opens the **Settings** overlay
+(`settings_overlay.go`) for live-previewing theme, pane color mode, live layout,
+pane count, preview ratio/visibility, typography (`glyphs`, `borders`, `density`,
+`tab_style`, `markdown`, `italic`), and status-line toggles, with `s` to save via
+`SavedSettings` / `config.Save` to `$XDG_CONFIG_HOME/ccdeck/config.toml`. `B`
+toggles the bottom live resource status bar (`statusline_bar.go`), which sums
+live session count, process count, CPU %, RSS memory, 5-minute token burn rate,
+max context %, and optional self heap memory. `y` copies the selected session's
+resume command (`claude --resume` / `agy --resume`), focused transcript entry,
+or active Markdown file path via OSC 52 (`tea.SetClipboard`). `T` cycles the
+theme (built-ins first, then custom ones, and stops following the terminal
+background), `q` or `ctrl+c` quits (`ctrl+c` even when `quit` is rebound),
+`esc` goes back: from a tab to where it was opened, from Live and Usage to
+Sessions, and it clears a filter. The terminal title is `ccdeck · N waiting`
+while any session waits. Mouse: wheel scrolls, click selects (a click on a tool
+call folds it; a click on header tabs switches or closes them; double-click
+opens a transcript tab).
 
-**Theme.** A theme is a struct of semantic colour tokens (background, surface,
-border, focused border, text, muted text, accent, one colour per status,
-error, three gauge steps) from which all styles are derived in one place. No
-colour literals in view code. Ship at least four built-ins with original
-names, including a light one and a high-contrast one, and pick light or dark
-by default from the terminal background. Status must never be carried by
+**Theme & Typography.** (`theme.go`, `styles.go`, `typography.go`): A theme is a
+struct of semantic colour tokens (background, surface, border, focused border,
+text, muted text, accent, one colour per status, error, three gauge steps, plus
+an 8-colour `panePalette` `pane_1`..`pane_8`) from which all styles are derived
+in one place. No colour literals in view code. Twelve built-in themes ship:
+`ember` (dark default), `tidepool`, `paper` (light default), `contrast`,
+`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `dracula`, `nord`,
+`rose-pine`, `catppuccin-latte` (light), and `solarized-light` (light); default
+selection checks the terminal background. Status must never be carried by
 colour alone: pair it with a glyph or word. Degrade cleanly on 256-colour and
-no-colour terminals.
+no-colour terminals. `[typography]` controls glyph sets (`unicode`, `nerd`,
+`ascii`), border presets (`rounded`, `sharp`, `thick`, `minimal`), density
+(`compact`, `comfortable`), tab styles (`pill`, `underline`, `bracket`), italics,
+and transcript Markdown rendering.
 
 **Layout.** Works from 80×24 up. Below ~100 columns the Sessions preview
 moves under the list or hides; the Live grid drops to fewer panes. Wide
@@ -581,16 +667,19 @@ never by byte length.
   them with `index.NewMulti` when both are available.
 - `ccdeck list [--json] [--live]` — sessions as a table or JSON (`core.Session`,
   meter report included).
-- `ccdeck show <id> [--json] [-n N | --entries N]` — one session's summary
-  (including `source` when present) and recent entries (20 by default, `0` for
-  all, labelling `agy` assistant text entries as `agy`). Ids may be abbreviated
-  to a unique prefix; an ambiguous or unknown one is an error.
+- `ccdeck show <id> [--json | --markdown] [-n N | --entries N]` — one session's
+  summary (including `source` when present) and recent entries (20 by default,
+  `0` for all, labelling `agy` assistant text entries as `agy`). `--markdown`
+  exports the summary and entries as Markdown (`--json` and `--markdown` are
+  mutually exclusive). Ids may be abbreviated to a unique prefix; an ambiguous
+  or unknown one is an error.
 - `ccdeck doctor` — what was found: both the Claude directory (`index`) and
   Antigravity CLI directory (`agy`), counts, skipped lines, parse time, price
   tiers in use, live sessions, the status-line meter (whether it is feeding, the
   limits last reported, the setting that enables it), tmux, `claude` and `agy`
-  binaries, config path, colour profile, and an example config. The first thing
-  to run when Claude Code or Antigravity CLI changes a format.
+  binaries, resolved resume mode, detected `tab launcher`, config path, colour
+  profile, and an example config. The first thing to run when Claude Code or
+  Antigravity CLI changes a format.
 - `ccdeck statusline [--wrap '<command>'] [--wrap-timeout D]` — the meter's
   helper, below. It parses its own arguments and never fails.
 - `ccdeck update [--check] [--version TAG]` — explicit opt-in HTTPS + SHA-256
@@ -599,7 +688,8 @@ never by byte length.
   regular `ccdeck` binary with bounded reads, and replaces the target executable
   atomically.
 - `ccdeck version`, also `ccdeck --version`.
-- `ccdeck completion <shell>` — completion script, generated by cobra.
+- `ccdeck completion [bash|zsh|fish|powershell]` — shell completion script,
+  generated by cobra.
 
 `list`, `show` and `doctor` load the config file for `[prices]`; a bad config is
 an error for them as for the TUI.

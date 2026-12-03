@@ -103,14 +103,14 @@ Quick install or update on Linux and macOS (downloads the matching release tarba
 curl -fsSL https://raw.githubusercontent.com/DanielTso/ccdeck/main/install.sh | sh
 ```
 
-Set `CCDECK_VERSION=v0.3.0` to install a specific release tag.
+Set `CCDECK_VERSION=v0.4.0` to install a specific release tag.
 
 Once installed, update in place from GitHub Releases over HTTPS with SHA-256 verification:
 
 ```sh
 ccdeck update --check            # check whether a newer release exists
 ccdeck update                    # download, verify SHA-256, and replace ccdeck
-ccdeck update --version v0.3.0   # install a specific release tag
+ccdeck update --version v0.4.0   # install a specific release tag
 ```
 
 To build from source (requires Go 1.27.4 or newer; see `go.mod`):
@@ -129,8 +129,7 @@ Tagged releases (`vX.Y.Z`) publish `tar.gz` archives for Linux and macOS (amd64 
 `make snapshot` builds them locally without publishing. Linux (WSL2 included) is the primary target; see
 [Platforms](#platforms).
 
-Optional runtime dependencies: `claude` or `agy` on `PATH` to resume sessions (`claude` also supports forking and
-starting new sessions), and `tmux` for the tmux resume modes and for focusing a running session.
+Optional runtime dependencies: `claude` or `agy` on `PATH` to resume or start sessions (`claude` also supports forking), and `tmux` for the tmux resume modes and for focusing a running session.
 
 ## Quick start
 
@@ -145,27 +144,29 @@ live grid, `3` shows usage, `o` opens the full transcript, and `?` lists every k
 
 ## Views
 
-Four views. `1`, `2` and `3` switch between the first three; the transcript opens from any of them with `o`. The
-header shows the view tabs, the tightest rate limit when the [status-line meter](#status-line-meter-opt-in)
-reports one, and a count of sessions by status. The terminal window title becomes
-`ccdeck · N waiting` while any session is waiting for you.
+Three primary views (`1`, `2`, `3`) plus up to six non-destructive open tabs (`4`..`9`) for transcripts (`o`, `A`) and Markdown files (`M`). The header shows the view tabs, any open transcript or document tabs, the tightest rate limit when the [status-line meter](#status-line-meter-opt-in) reports one, and a count of sessions by status. The terminal window title becomes `ccdeck · N waiting` while any session is waiting for you. A live resource status bar sits above the footer (toggleable with `B`) showing live count, process count, CPU %, RSS memory, 5-minute token burn rate, and max context %.
 
 ### Keys that work everywhere
 
 | Key | Action |
 | --- | --- |
 | `1` `2` `3` | Sessions, Live, Usage |
-| `o` | Open the selected session's transcript (from Sessions, Live or Usage) |
+| `4`..`9` | Switch to open transcript or Markdown tab |
+| `o` | Open the selected session's transcript in a tab (from Sessions, Live or Usage) |
+| `[` `]` | Previous or next tab across views and open tabs |
+| `ctrl+w`, `X` | Close the active open tab |
+| `,` | Open the interactive Theme, Typography & Pane Settings overlay |
+| `B` | Toggle the live resource status bar |
+| `y` | Copy the selected session's resume command, focused transcript entry, or `.md` path (OSC 52) |
 | `?` | Help overlay listing the bindings active in the current view; `?` or `esc` closes it |
 | `T` | Switch to the next theme (built-ins first, then your own) |
-| `esc` | Back: from the transcript to where you came from, from Live and Usage to Sessions |
+| `esc` | Back: from a tab to where you came from, from Live and Usage to Sessions |
 | `q`, `ctrl+c` | Quit |
 | `↑`/`k` `↓`/`j` | Move or scroll one line |
 | `PgUp`/`ctrl+u` `PgDn`/`ctrl+d` | Move or scroll a page |
 | `home` `end` | First or last item (in Live, top or bottom of the focused pane) |
 
-Mouse: the wheel scrolls, a click selects a row or pane, and a click on a tool call in the transcript folds or
-unfolds it. `ctrl+c` always quits, even if you rebind `quit`.
+Mouse: the wheel scrolls, a click selects a row, pane, or header tab (clicking `×` closes a tab), double-clicking a session or live pane opens its transcript tab, and clicking a tool call in the transcript folds or unfolds it. `ctrl+c` always quits, even if you rebind `quit`.
 
 ### Sessions (`1`)
 
@@ -180,7 +181,12 @@ the list, and a short window hides it.
 | --- | --- |
 | `enter` | Resume the session; for a running session, focus it (needs tmux, see [below](#resume-fork-new-and-focus)) |
 | `f` | Fork: resume into a new session id and leave the original untouched (ended Claude Code sessions only) |
-| `n` | New `claude` session in the selected session's project directory |
+| `n` | New session in the selected session's project directory (`claude`, falling back to `agy` when `claude` is absent) |
+| `o` | Open the session transcript in a tab |
+| `A` | Open a subagent transcript in a tab |
+| `M` | Open a Markdown (`.md`) file referenced in the conversation in a searchable reader tab |
+| `P` | Show or hide the preview pane |
+| `{` `}` | Narrower or wider preview split ratio |
 | `/` | Fuzzy filter on title, project and branch; `enter` keeps it, `esc` clears it |
 | `p` | Search past prompts; `enter` jumps to the session that prompt belongs to, `esc` closes |
 | `s` | Cycle sort: recent, project, context, cost |
@@ -193,7 +199,7 @@ plain case-insensitive substring search across Claude Code's `history.jsonl` and
 ### Live (`2`)
 
 A grid of panes, one per running session, each following its conversation as it grows. A pane header shows the
-status badge, title, project, model, context gauge and cost. A session that starts waiting for approval gets a
+status badge, title, project, model, context gauge, cost, and live CPU/RSS usage. A session that starts waiting for approval gets a
 pane first, with a double border, a `WAITING` badge and the text of what it is waiting for.
 
 | Key | Action |
@@ -201,12 +207,16 @@ pane first, with a double border, a `WAITING` badge and the text of what it is w
 | `tab` `shift+tab` | Move focus to the next or previous pane |
 | `z` | Zoom the focused pane to the full view; again to unzoom |
 | `+` `-` | Show more or fewer panes (1 to 16, as many as fit the window) |
+| `L` | Cycle grid layout: `auto`, `grid`, `columns`, `rows`, `main-side` |
+| `m` | Pin or unpin the focused session in its pane |
+| `<` `>` | Swap the focused pane left or right |
+| `{` `}` | Narrower or wider `main-side` split ratio |
 | `enter` | Focus the pane's session (or resume it, if it has ended) |
 | `↑` `↓` `PgUp` `PgDn` `home` `end` | Scroll the focused pane; a scrolled pane holds still until you return to the bottom |
 | `esc` | Unzoom, then back to Sessions |
 
-Panes are filled with running sessions only. On Linux, live `agy` session detection tracks active Antigravity CLI sessions alongside Claude Code sessions in `2 Live` and `ccdeck list --live`, reporting `busy` and `idle` transitions from `/proc` and transcript activity. A pane keeps its session even after it ends, until the room is needed for
-a running one. The grid never shows empty panes: with fewer sessions than panes it shows one pane per session, and
+Panes are filled with running sessions only. Live `agy` session detection tracks active Antigravity CLI sessions alongside Claude Code sessions in `2 Live` and `ccdeck list --live` on both Linux (`/proc`) and macOS (`ps`), reporting `busy` and `idle` transitions. A pane keeps its session even after it ends, until the room is needed for
+a running one (never evicting a focused or pinned pane). The grid never shows empty panes: with fewer sessions than panes it shows one pane per session, and
 with nothing running a single message says so. Running sessions that do not fit are listed in the strip under the
 grid, waiting ones first. The default pane count is 4 (`live_panes`); small windows show fewer, always keeping the
 focused session on screen, and the other panes come back where they were when the window grows again.
@@ -228,32 +238,34 @@ cost. "Fresh" means tokens that were not served from the prompt cache; see
 | `o` | Open its transcript |
 | `esc` | Back to Sessions |
 
-### Transcript (`o`)
+### Transcript (`o`, `A`) and Markdown Reader (`M`)
 
-The whole conversation of one session, scrollable. Prompts and replies are shown as written; each tool call is
-folded to one line with its result; thinking blocks are folded too. When you are at the bottom it follows new
-entries (the header says `following`); `end` returns to the bottom.
+Press `o` (or double-click a session or live pane) to open a session's full conversation in a persistent tab without clobbering other open tabs (up to 6 tabs at once, mapped to `4`..`9`, cycled with `[` / `]`, and closed with `ctrl+w`, `X`, or clicking `×`). In `1 Sessions`, `A` opens a subagent's transcript in its own tab, and `M` opens a `.md` file referenced by the conversation in a scrollable, searchable Markdown tab.
+
+Transcripts render Markdown by default (headings, bold, italic, inline code, blockquotes, lists, and fenced code blocks; toggleable in `[typography]` or `,` Settings). Each tool call is folded to one line with its result; thinking blocks are folded too. When you are at the bottom it follows new entries (the header says `following`); `end` returns to the bottom.
 
 | Key | Action |
 | --- | --- |
 | `tab` `shift+tab` | Select the next or previous tool call or thinking block |
 | `enter` `space` | Expand or fold the selected one |
 | `e` | Expand all, or fold all if none is folded |
-| `/` | Find in the transcript; `enter` keeps the search, `esc` clears it |
+| `/` | Find in the transcript or Markdown tab; `enter` keeps the search, `esc` clears it |
 | `n` `N` | Next or previous match |
+| `y` | Copy the focused transcript entry (or resume command / `.md` path) via OSC 52 |
+| `ctrl+w`, `X` | Close the active open tab |
 | `esc` | Clear the search; if there is none, go back |
 
 ## Commands
 
 ```text
-ccdeck                       the dashboard
+ccdeck                                       the dashboard
 ccdeck list [--json] [--live]
-ccdeck show <id> [--json] [-n N | --entries N]
+ccdeck show <id> [--json | --markdown] [-n N | --entries N]
 ccdeck doctor
 ccdeck statusline [--wrap '<command>'] [--wrap-timeout D]   Claude Code's status-line helper (opt-in)
 ccdeck update [--check] [--version TAG]                     self-update from GitHub Releases
-ccdeck version               also: ccdeck -v, ccdeck --version
-ccdeck completion <shell>    shell completion script (generated by cobra)
+ccdeck version                               also: ccdeck -v, ccdeck --version
+ccdeck completion [bash|zsh|fish|powershell] shell completion script (generated by cobra)
 ```
 
 Flags that every command accepts, except `statusline`, which takes none of them and ignores any it is given:
@@ -291,7 +303,7 @@ One session's summary (`source`, status, process, project, branch, model, start 
 the status-line meter's last report, tokens per model and price tier, such as `claude-opus-5-5 (fast)`,
 subagents) followed by its most recent conversation entries. `<id>` may be any prefix that
 matches only one session; an ambiguous or unknown prefix is an error that says so. `-n` sets how many entries to
-show (default 20, `0` for all). `--json` prints `{"session": …, "entries": […]}`.
+show (default 20, `0` for all). `--json` prints `{"session": …, "entries": […]}` and `--markdown` exports the summary and entries as Markdown (`--json` and `--markdown` cannot be used together).
 
 ### `ccdeck doctor`
 
@@ -310,13 +322,11 @@ Reports what ccdeck finds, then prints an example config file. Run it first when
 - the Antigravity CLI directory and what is in it: `brain/` transcripts, sessions and files read, lines read and
   **malformed lines skipped**, scan time, directory watches (or "polling only"), and any warnings;
 - `tmux` (version, and whether you are inside it), the `claude` and `agy` binaries, the effective resume mode, the
-  config file and whether it exists, and the terminal's colour profile.
+  detected `tab launcher`, the config file and whether it exists, and the terminal's colour profile.
 
 ## Configuration
 
-ccdeck works without a config file. To customise it, save the example below as
-`$XDG_CONFIG_HOME/ccdeck/config.toml` (usually `~/.config/ccdeck/config.toml`; `ccdeck doctor` prints the exact
-path it will read and the same example). Every setting is optional, and the active lines below are the defaults.
+ccdeck works without a config file. To customise it, press `,` in the dashboard to tweak theme, layout, typography, and status-line settings with instant live preview and press `s` to save atomically to `$XDG_CONFIG_HOME/ccdeck/config.toml` (usually `~/.config/ccdeck/config.toml`), or save the example below manually (`ccdeck doctor` prints the exact path it will read and the same example). Every setting is optional, and the active lines below are the defaults.
 
 ```toml
 # ccdeck configuration.
@@ -329,13 +339,52 @@ path it will read and the same example). Every setting is optional, and the acti
 [layout]
 # Share of the screen width given to the preview pane, from 0.2 to 0.8.
 preview_ratio = 0.55
+# Show the preview pane in the list view.
+show_preview = true
 # Panes in the live grid, from 1 to 16.
 live_panes = 4
+# Live grid arrangement: auto, grid, columns, rows or main-side.
+live_layout = "auto"
 # Group the session list by project.
 group_by_project = false
+# How live panes pick colours: palette, by-source, by-project or uniform.
+pane_color_mode = "palette"
+# Optional custom palette colours for pane_color_mode "palette" (#rgb, #rrggbb or ANSI 0..255).
+# pane_colors = ["#ff8800", "#00aaff"]
+
+# Optional per-pane colour overrides (border, title, badge).
+# Valid pane slots: list, preview, usage_summary, usage_models, live_1..live_16.
+# [layout.panes.live_1]
+# border = "#ff8800"
+# title = "#ffffff"
+# badge = "240"
+
+[typography]
+# Icon set: unicode, nerd or ascii.
+glyphs = "unicode"
+# Border style: rounded, sharp, thick or minimal.
+borders = "rounded"
+# Spacing density: compact or comfortable.
+density = "compact"
+# Tab header style: underline, pill or bracket.
+tab_style = "pill"
+# Allow italic text where the theme uses it.
+italic = true
+# Render markdown in session transcripts.
+markdown = true
+
+[status_line]
+# Enable the status line section.
+enabled = true
+# Show CPU and memory resource indicators.
+show_resources = true
+# Show token and cost burn rate.
+show_burn_rate = true
+# Show ccdeck's own memory usage.
+show_self_mem = false
 
 [resume]
-# How a session is opened: auto, suspend, tmux-window or tmux-split.
+# How a session is opened: auto, tab, suspend, tmux-window or tmux-split.
 # auto uses a new tmux window inside tmux and suspends ccdeck otherwise.
 mode = "auto"
 # The claude binary: a name looked up on PATH, or a full path.
@@ -372,6 +421,9 @@ Rules:
 - Unknown keys, a bad value or an out-of-range number are errors that name the key (for example
   `key layout.live_panes: 20 is outside 1 to 16`), so typos are caught rather than ignored.
 - `layout.preview_ratio` is 0.2 to 0.8; `layout.live_panes` is 1 to 16.
+- `layout.live_layout` is `auto`, `grid`, `columns`, `rows`, or `main-side`; `layout.pane_color_mode` is `palette`, `by-source`, `by-project`, or `uniform`.
+- `[layout.panes.<slot>]` valid slots are `list`, `preview`, `usage_summary`, `usage_models`, and `live_1`..`live_16`.
+- `[typography]` options: `glyphs` (`unicode`, `nerd`, `ascii`), `borders` (`rounded`, `sharp`, `thick`, `minimal`), `density` (`compact`, `comfortable`), `tab_style` (`pill`, `underline`, `bracket`), `italic` (`true`/`false`), `markdown` (`true`/`false`).
 - A `[prices]` model id may end in `+fast`, `+long` or `+fast+long` (see [price tiers](#cost-and-context-figures));
   any other `+` suffix is an error.
 - `theme` unset picks `ember` or `paper` from the terminal's background colour. `--theme` overrides the file.
@@ -386,10 +438,10 @@ its keys; actions you leave out keep their defaults. The footer and the `?` over
 
 | Group | Action (default keys) |
 | --- | --- |
-| global | `sessions` (1), `live` (2), `usage` (3), `open` (o), `help` (?), `theme` (T), `back` (esc), `quit` (q, ctrl+c) |
+| global | `sessions` (1), `live` (2), `usage` (3), `open` (o), `yank` (y), `settings` (,), `status_bar` (B), `close_tab` (ctrl+w, X), `next_tab` (]), `prev_tab` ([), `help` (?), `theme` (T), `back` (esc), `quit` (q, ctrl+c) |
 | move | `up` (up, k), `down` (down, j), `page_up` (pgup, ctrl+u), `page_down` (pgdown, ctrl+d), `top` (home), `bottom` (end) |
-| sessions | `resume` (enter), `fork` (f), `new` (n), `filter` (/), `search` (p), `sort` (s), `group` (g), `scope` (a) |
-| live | `next_pane` (tab), `prev_pane` (shift+tab), `zoom` (z), `more_panes` (+), `fewer_panes` (-), and `resume` (enter) |
+| sessions | `resume` (enter), `fork` (f), `new` (n), `filter` (/), `search` (p), `sort` (s), `group` (g), `scope` (a), `toggle_preview` (P), `shrink_split` ({), `grow_split` (}), `subagent` (A), `markdown_doc` (M) |
+| live | `next_pane` (tab), `prev_pane` (shift+tab), `zoom` (z), `more_panes` (+), `fewer_panes` (-), `live_layout` (L), `pin_pane` (m), `swap_left` (<), `swap_right` (>), `shrink_split` ({), `grow_split` (}), and `resume` (enter) |
 | usage | `resume` (enter) |
 | transcript | `next_fold` (tab), `prev_fold` (shift+tab), `expand` (enter, space), `expand_all` (e), `find` (/), `next_match` (n), `prev_match` (N) |
 
@@ -397,23 +449,32 @@ An unknown action, an empty key list, or one key bound to two actions that are a
 at start-up that names the keys involved (for example `key "n" is bound to both "quit" and "new"`). The same key
 may be used for different actions in different views. `ctrl+c` always quits.
 
-## Themes
+## Themes, typography, and resource status bar
 
-Four built-in themes:
+Twelve built-in themes:
 
-| Name | Style |
-| --- | --- |
-| `ember` | dark, warm; the default on a dark terminal |
-| `tidepool` | dark, cool |
-| `paper` | light; the default on a light terminal |
-| `contrast` | black and white with saturated status colours |
+| Name | Mode | Style |
+| --- | --- | --- |
+| `ember` | dark | warm; the default on a dark terminal |
+| `tidepool` | dark | cool teal and slate |
+| `paper` | light | warm light; the default on a light terminal |
+| `contrast` | dark | black and white with saturated status colours |
+| `tokyo-night` | dark | deep indigo with cool blue accents |
+| `catppuccin-mocha` | dark | soft pastel tones on dark base |
+| `catppuccin-latte` | light | soft pastel tones on light base |
+| `gruvbox-dark` | dark | retro warm earth tones |
+| `dracula` | dark | purple and cyan on dark charcoal |
+| `nord` | dark | arctic blue-grey palette |
+| `rose-pine` | dark | muted rose and pine on deep plum |
+| `solarized-light` | light | classic warm cream light palette |
 
-Press `T` to cycle through them (the status line names the theme), or set `theme = "paper"` in the config, or run
-`ccdeck --theme contrast`. With no theme set, ccdeck asks the terminal for its background colour at start-up and
-uses `ember` or `paper`; pressing `T` stops it following the terminal.
+Press `T` to cycle through them (the status line names the theme), pick one in the `,` Settings overlay, set `theme = "paper"` in the config, or run `ccdeck --theme contrast`. With no theme set, ccdeck asks the terminal for its background colour at start-up and uses `ember` or `paper`; pressing `T` or changing the theme in Settings stops it following the terminal.
 
-Status is never carried by colour alone: each status has its own glyph and word. With `NO_COLOR=1` set, ccdeck
-draws without colour, keeps bold text and glyphs, and leaves the terminal's own default colours alone.
+Status is never carried by colour alone: each status has its own glyph and word. With `NO_COLOR=1` set, ccdeck draws without colour, keeps bold text and glyphs, and leaves the terminal's own default colours alone.
+
+**Per-pane colours.** Set `[layout] pane_color_mode` to `"palette"` (cycles the 8-colour palette or custom `pane_colors`), `"by-source"` (distinguishes `claude` vs `agy`), `"by-project"` (hashes project path), or `"uniform"`. Override individual slots with `[layout.panes.<slot>]` (`border`, `title`, `badge`) for `list`, `preview`, `usage_summary`, `usage_models`, or `live_1`..`live_16`.
+
+**Typography and live resource status bar.** Configure `[typography]` for icon style (`glyphs`), border style (`borders`), spacing (`density`), header tab look (`tab_style`), italics (`italic`), and transcript Markdown rendering (`markdown`). Press `B` at any time to toggle the bottom status bar, which shows live session count, OS process count, CPU %, RSS memory, rolling 5-minute token burn rate (`tok/m`), max context %, and optional self heap memory (`[status_line]`).
 
 ### Defining a theme
 
@@ -441,6 +502,7 @@ gauge_high = "#c23a12"
 | `busy`, `idle`, `waiting`, `ended`, `unknown` | one colour per session status |
 | `error` | errors and failed tool results |
 | `gauge_low`, `gauge_mid`, `gauge_high` | the three steps of the context gauge |
+| `pane_1`..`pane_8` | the 8-colour pane palette used by `pane_color_mode = "palette"` |
 
 A custom theme may be based on another custom theme, which may have a base of its own: a theme takes the colours of
 its base and its base's bases, and its own keys win. A chain may hold up to five custom themes, itself included.
@@ -455,7 +517,7 @@ name, an unknown token and a bad colour are errors that name the key (for exampl
 ## Resume, fork, new and focus
 
 Resuming a Claude Code session runs `claude --resume <session id>` in the session's project directory; forking adds
-`--fork-session`; a new session (`n`) runs `claude` in the project directory of the selected session. Resuming an
+`--fork-session`; a new session (`n`) runs `claude` (or falls back to `agy` when `claude` is not installed on `PATH`) in the project directory of the selected session. Resuming an
 Antigravity CLI session runs `agy --resume <session id>` in the session's project directory; forking (`--fork-session`)
 is Claude Code–only and returns an error for `agy` sessions. ccdeck passes no other flags. When ccdeck reads a
 non-default directory (from `--claude-dir`/`CLAUDE_CONFIG_DIR` or `--agy-dir`/`ANTIGRAVITY_CLI_DIR`), `claude` or `agy`
@@ -466,13 +528,13 @@ full path). Where the command runs is `[resume] mode`:
 
 | Mode | Behaviour |
 | --- | --- |
-| `auto` (default) | `tmux-window` when ccdeck runs inside tmux (`$TMUX` is set), otherwise `suspend` |
+| `auto` (default) | `tmux-window` inside tmux (`$TMUX`), else a native terminal tab when detected, otherwise `suspend` |
+| `tab` | Opens a detached `tmux` window inside tmux, or a native terminal tab (`Windows Terminal`/WSL via `wt.exe` + `wsl.exe`, `WezTerm`, `Kitty`, `gnome-terminal`, `konsole`, `xfce4-terminal`) using direct argument vectors without shell interpolation; fails when none is available |
 | `suspend` | ccdeck steps aside and gives its terminal to `claude` or `agy`; when it exits, the dashboard returns and refreshes |
 | `tmux-window` | Opens `claude` or `agy` in a new tmux window; ccdeck keeps running. Needs tmux; outside tmux this is an error |
 | `tmux-split` | Splits the current tmux window and runs `claude` or `agy` in the new pane. Same requirements |
 
-Without tmux, only `suspend` works, and `auto` means `suspend`. With tmux, `auto` gives you a window per session
-and keeps the dashboard on screen.
+Without tmux or a supported terminal tab launcher, `auto` falls back to `suspend`. Inside tmux or a supported terminal, `auto` and `tab` give you a tab or window per session and keep the dashboard on screen.
 
 **A running session is never resumed a second time.** On a running session, `enter` focuses it and `f` tells you
 to fork once it has ended. **Focus** works inside tmux only: ccdeck asks tmux for its panes, finds the one whose
@@ -482,7 +544,7 @@ tmux does not know), the status line says the session is already running, as whi
 reached from here. Focus reads `/proc`, so it is Linux-only.
 
 Resume, fork and new fail with a message in the status line, and nothing is started, when the session's project
-directory no longer exists, when `claude` or `agy` is not found, or when a tmux mode is configured outside tmux. In
+directory no longer exists, when neither `claude` nor `agy` is found, or when a tmux or tab mode is configured without a supported environment. In
 `--demo` the projects do not exist, so these actions fail by design.
 
 ## Status-line meter (opt-in)
@@ -627,7 +689,7 @@ Limits to keep in mind:
 
 ## Privacy
 
-`ccdeck`, `list`, `show`, `doctor`, and `statusline` run locally with zero network calls, no telemetry, and no price fetching. Only the explicit `ccdeck update` subcommand contacts GitHub Releases over HTTPS (enforcing HTTPS redirects and verifying the archive's SHA-256 checksum against `checksums.txt`). The only local programs `ccdeck` starts are `claude`, `agy`, and `tmux` when you ask, plus the command you pass to `statusline --wrap`.
+`ccdeck`, `list`, `show`, `doctor`, and `statusline` run locally with zero network calls, no telemetry, and no price fetching. Only the explicit `ccdeck update` subcommand contacts GitHub Releases over HTTPS (enforcing HTTPS redirects and verifying the archive's SHA-256 checksum against `checksums.txt`). The only local programs `ccdeck` starts are `claude`, `agy`, `tmux`, or a native terminal tab launcher when you ask, plus the command you pass to `statusline --wrap` (and read-only `ps` on macOS for live `agy` and resource sampling).
 
 - **Reads**: under the Claude directory, session transcripts and subagent transcripts (`projects/`), the live
   session registry (`sessions/*.json`), `history.jsonl`, and the model catalog; plus Claude Code's global config file
@@ -635,12 +697,13 @@ Limits to keep in mind:
   types that carry prompt plumbing and account details. Under the Antigravity CLI directory, it reads
   `brain/<id>/.system_generated/logs/transcript.jsonl` and `.system_generated/subagents/*.json` (folding subagents
   into parent sessions and deriving `ProjectDir` from `workspaceUris` or tool-call paths).
-- **Writes**: nothing under the Claude or Antigravity CLI directories. Its only file is a cache of derived numbers at
+- **Writes**: nothing under the Claude or Antigravity CLI directories. Its cache holds derived numbers at
   `$XDG_CACHE_HOME/ccdeck/` (default `~/.cache/ccdeck/`), one `index-<hash>.json` per Claude directory, mode 0600
   in a 0700 directory. It holds, per transcript: file size and modification time, how far ccdeck has read, line
   counts, the project directory path, git branch, model ids, message ids, timestamps and token counts per model,
   and byte offsets. It holds no conversation text, titles or prompts. Delete it whenever you like; the next start
-  re-reads the transcripts.
+  re-reads the transcripts. When you press `s` in the `,` Settings overlay, `ccdeck` writes your preferences
+  atomically to `$XDG_CONFIG_HOME/ccdeck/config.toml` (mode 0600).
 - Conversation text is read from the transcripts when a view needs it and kept in memory only while ccdeck runs.
 - **Status-line meter** (only if you enable it): `ccdeck statusline` reads the JSON Claude Code passes on stdin and
   writes numbers only to `$XDG_STATE_HOME/ccdeck/meter/` (see
@@ -649,8 +712,7 @@ Limits to keep in mind:
 ## Platforms
 
 Linux first; it was built and tested on WSL2. Release archives are built for Linux and macOS. On
-macOS there is no `/proc`: ccdeck can only check that a registered pid exists (so a stale Claude registry file can show
-as running), live `agy` session detection is unavailable, and Focus is unavailable. There are no Windows builds. The test suite runs on macOS in CI, but the
+macOS there is no `/proc`: ccdeck detects live `agy` processes and samples live OS process-tree CPU/RSS usage via `ps`, while Claude registry staleness checks can only verify that a registered pid exists and `Focus` (tmux pane lookup) is Linux-only. There are no Windows builds, though running under WSL2 in Windows Terminal supports native tab launching via `wt.exe` + `wsl.exe`. The test suite runs on macOS in CI, but the
 dashboard has not been used interactively on a Mac.
 
 ## Development
@@ -673,10 +735,10 @@ make help         # all targets
 | `clean` | Remove `bin` and `dist` |
 
 Layout: `cmd/` (cobra commands), `internal/core` (the shared types: session, store, launcher),
-`internal/claude` (parsers for the Claude directory), `internal/agy` (parsers and store for the Antigravity CLI
+`internal/claude` (parsers and resource sampler for the Claude directory), `internal/agy` (parsers, resource sampler, context-window catalog, and store for the Antigravity CLI
 directory), `internal/index` (scan, cache, watch, and `MultiStore` in `multi.go`),
 `internal/meter` (the status-line meter's input and state files), `internal/demo` (the `--demo` data),
-`internal/config`, `internal/launch` and `internal/tui` (Bubble Tea v2).
+`internal/config` (TOML loader, validator, and `save.go`), `internal/launch`, and `internal/tui` (Bubble Tea v2, including `doc_tab.go`, `markdown.go`, `typography.go`, `statusline_bar.go`, and `settings_overlay.go`).
 `docs/ARCHITECTURE.md` describes the design, the on-disk formats and the hard rules. The tests use only
 synthetic fixtures and never read your real `~/.claude` or `~/.gemini/antigravity-cli`.
 

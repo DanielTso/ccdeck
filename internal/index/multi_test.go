@@ -535,3 +535,64 @@ drained:
 		t.Fatal("expected channel from closed MultiStore to be closed")
 	}
 }
+
+type customErrReadyStore struct {
+	*fakeReadyStore
+	entriesErr error
+}
+
+func (c *customErrReadyStore) Entries(id string, limit int) ([]core.Entry, error) {
+	ents, err := c.fakeReadyStore.Entries(id, limit)
+	if errors.Is(err, ErrUnknownSession) && c.entriesErr != nil {
+		return nil, c.entriesErr
+	}
+	return ents, err
+}
+
+func TestMultiStoreSubagentEntries(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	s1Base := newFakeReadyStore()
+	s1Base.sessions["top1"] = core.Session{ID: "top1", LastActivity: t0}
+	s1Base.entries["top1"] = []core.Entry{{Kind: core.EntryPrompt, Text: "p1"}}
+	s1Base.markReady()
+	s1 := &customErrReadyStore{
+		fakeReadyStore: s1Base,
+		entriesErr:     errors.New("agy: unknown session: missing"),
+	}
+
+	s2 := newFakeReadyStore()
+	s2.sessions["top2"] = core.Session{ID: "top2", LastActivity: t0}
+	s2.entries["sub-in-s2"] = []core.Entry{
+		{Kind: core.EntryPrompt, Text: "sub1"},
+		{Kind: core.EntryText, Text: "sub2"},
+	}
+	s2.markReady()
+
+	m := NewMulti(s1, s2)
+	defer func() { _ = m.Close() }()
+
+	ents, err := m.Entries("sub-in-s2", 0)
+	if err != nil {
+		t.Fatalf("Entries(sub-in-s2) err = %v", err)
+	}
+	if len(ents) != 2 || ents[0].Text != "sub1" || ents[1].Text != "sub2" {
+		t.Fatalf("Entries(sub-in-s2) = %+v", ents)
+	}
+
+	limited, err := m.Entries("sub-in-s2", 1)
+	if err != nil || len(limited) != 1 || limited[0].Text != "sub2" {
+		t.Fatalf("Entries(sub-in-s2, 1) = %+v, err=%v", limited, err)
+	}
+
+	if _, err := m.Entries("missing", 0); !errors.Is(err, ErrUnknownSession) {
+		t.Fatalf("Entries(missing) err = %v, want ErrUnknownSession", err)
+	}
+
+	// Non-unknown errors from a child store must propagate immediately.
+	ioErr := errors.New("disk read failed")
+	s1.entriesErr = ioErr
+	if _, err := m.Entries("sub-in-s2", 0); !errors.Is(err, ioErr) {
+		t.Fatalf("Entries with ioErr = %v, want %v", err, ioErr)
+	}
+}

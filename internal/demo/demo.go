@@ -261,13 +261,21 @@ func (st *Store) Step() {
 			st.limits[i], st.limitsAt = fresh, now
 		}
 	}
-	var changed []string
+	var (
+		changed         []string
+		sessionsChanged bool
+	)
 	for _, x := range st.sessions {
 		if x.active && st.advance(x, now) {
 			changed = append(changed, x.s.ID)
+			sessionsChanged = true
+		}
+		if x.s.Live != nil && x.s.Live.Resources != nil {
+			st.fluctuateResources(x)
+			sessionsChanged = true
 		}
 	}
-	if len(changed) == 0 {
+	if !sessionsChanged {
 		return
 	}
 	st.publish(core.Event{Kind: core.SessionsChanged})
@@ -307,6 +315,10 @@ func clone(s core.Session) core.Session {
 	s.Subagents = slices.Clone(s.Subagents)
 	if s.Live != nil {
 		l := *s.Live
+		if l.Resources != nil {
+			r := *l.Resources
+			l.Resources = &r
+		}
 		s.Live = &l
 	}
 	if s.Meter != nil {

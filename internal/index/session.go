@@ -291,6 +291,9 @@ func (s *Store) summarize(t *tracked, now time.Time) core.Session {
 		in.Subagents = append(in.Subagents, claude.SubagentInput{ID: sa.id, Meta: sa.meta, Acc: sa.f.acc})
 	}
 	sum := acc.Session(in)
+	if sum.Live != nil && s.tn.sampler != nil {
+		sum.Live.Resources = s.tn.sampler.Sample(sum.Live.PID)
+	}
 	if m, ok := s.meters[t.id]; ok {
 		applyMeter(&sum, m.rep.Meter, acc.ContextAt())
 	}

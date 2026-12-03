@@ -19,13 +19,52 @@ const exampleFile = `# ccdeck configuration.
 [layout]
 # Share of the screen width given to the preview pane, from 0.2 to 0.8.
 preview_ratio = 0.55
+# Show the preview pane in the list view.
+show_preview = true
 # Panes in the live grid, from 1 to 16.
 live_panes = 4
+# Live grid arrangement: auto, grid, columns, rows or main-side.
+live_layout = "auto"
 # Group the session list by project.
 group_by_project = false
+# How live panes pick colours: palette, by-source, by-project or uniform.
+pane_color_mode = "palette"
+# Optional custom palette colours for pane_color_mode "palette" (#rgb, #rrggbb or ANSI 0..255).
+# pane_colors = ["#ff8800", "#00aaff"]
+
+# Optional per-pane colour overrides (border, title, badge).
+# Valid pane slots: list, preview, usage_summary, usage_models, live_1..live_16.
+# [layout.panes.live_1]
+# border = "#ff8800"
+# title = "#ffffff"
+# badge = "240"
+
+[typography]
+# Icon set: unicode, nerd or ascii.
+glyphs = "unicode"
+# Border style: rounded, sharp, thick or minimal.
+borders = "rounded"
+# Spacing density: compact or comfortable.
+density = "compact"
+# Tab header style: underline, pill or bracket.
+tab_style = "pill"
+# Allow italic text where the theme uses it.
+italic = true
+# Render markdown in session transcripts.
+markdown = true
+
+[status_line]
+# Enable the status line section.
+enabled = true
+# Show CPU and memory resource indicators.
+show_resources = true
+# Show token and cost burn rate.
+show_burn_rate = true
+# Show ccdeck's own memory usage.
+show_self_mem = false
 
 [resume]
-# How a session is opened: auto, suspend, tmux-window or tmux-split.
+# How a session is opened: auto, tab, suspend, tmux-window or tmux-split.
 # auto uses a new tmux window inside tmux and suspends ccdeck otherwise.
 mode = "auto"
 # The claude binary: a name looked up on PATH, or a full path.

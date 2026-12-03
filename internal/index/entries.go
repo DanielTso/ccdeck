@@ -1,8 +1,10 @@
 package index
 
 import (
+	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/DanielTso/ccdeck/internal/claude"
@@ -37,9 +39,12 @@ func (cc *convCache) entries(id, path string, limit int) ([]core.Entry, error) {
 	cv := cc.get(id, path)
 	cv.mu.Lock()
 	defer cv.mu.Unlock()
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: not a regular file", path)
 	}
 	st := stampOf(fi)
 	if st == cv.stamp {
@@ -74,4 +79,22 @@ func (cc *convCache) get(id, path string) *conv {
 		cc.order = cc.order[1:]
 	}
 	return cv
+}
+
+func (s *Store) subagentPath(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var (
+		bestSessID string
+		bestPath   string
+	)
+	for sessID, p := range s.sums {
+		if path, ok := p.subPaths[id]; ok {
+			if bestPath == "" || strings.Compare(sessID, bestSessID) < 0 {
+				bestSessID = sessID
+				bestPath = path
+			}
+		}
+	}
+	return bestPath, bestPath != ""
 }

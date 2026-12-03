@@ -63,10 +63,16 @@ func (st *Store) build(sp spec, now time.Time) *session {
 		s.Meter = meterOf(s, last)
 	}
 	if sp.status != core.StatusEnded {
+		var resCopy *core.Resources
+		if sp.resources != nil {
+			r := *sp.resources
+			resCopy = &r
+		}
 		s.Live = &core.Live{
 			PID: sp.pid, Name: sp.name, Kind: "interactive", Status: sp.status,
 			WaitingFor: sp.waitingFor, StartedAt: start,
 			StatusSince: last.Add(-time.Duration(st.rng.IntN(90)) * time.Second),
+			Resources:   resCopy,
 		}
 		for t := now.Add(-time.Hour); t.Before(last); t = t.Add(time.Duration(90+st.rng.IntN(150)) * time.Second) {
 			if sp.model != "" && !t.Before(start) {
@@ -217,6 +223,33 @@ func setStatus(x *session, s core.Status, waitingFor string, now time.Time) {
 	x.s.Live.Status = s
 	x.s.Live.WaitingFor = waitingFor
 	x.s.Live.StatusSince = now
+}
+
+// fluctuateResources perturbs CPU, RSS, and process count on live sessions so
+// the resource status bar animates naturally in demo mode.
+func (st *Store) fluctuateResources(x *session) {
+	if x.s.Live == nil || x.s.Live.Resources == nil {
+		return
+	}
+	r := x.s.Live.Resources
+	const (
+		minRSS = 64 << 20
+		maxRSS = 1024 << 20
+	)
+	switch x.s.Live.Status {
+	case core.StatusBusy:
+		r.CPUPercent = min(max(r.CPUPercent+(st.rng.Float64()-0.45)*18.0, 12.0), 145.0)
+		r.RSSBytes = min(max(r.RSSBytes+int64(st.rng.IntN(11)-4)*(1<<20), minRSS), maxRSS)
+		r.ProcCount = 1 + len(x.s.Subagents)
+	case core.StatusWaiting:
+		r.CPUPercent = min(max(0.8+st.rng.Float64()*1.8, 0.2), 5.0)
+		r.RSSBytes = min(max(r.RSSBytes+int64(st.rng.IntN(3)-1)*(1<<20), minRSS), maxRSS)
+		r.ProcCount = 1
+	default:
+		r.CPUPercent = min(max(0.1+st.rng.Float64()*1.1, 0.1), 3.0)
+		r.RSSBytes = min(max(r.RSSBytes+int64(st.rng.IntN(3)-1)*(1<<20), minRSS), maxRSS)
+		r.ProcCount = 1
+	}
 }
 
 // work appends the next step of the work script and the tokens it cost.

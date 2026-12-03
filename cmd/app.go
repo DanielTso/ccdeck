@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -243,6 +244,17 @@ func tuiOptions(cfg config.Config, theme string, st core.Store, l core.Launcher)
 	for name, t := range cfg.Themes {
 		themes[name] = tui.ThemeSpec{Base: t.Base, Colors: t.Colors}
 	}
+	var panes map[string]tui.PaneColorSpec
+	if len(cfg.Layout.Panes) > 0 {
+		panes = make(map[string]tui.PaneColorSpec, len(cfg.Layout.Panes))
+		for slot, p := range cfg.Layout.Panes {
+			panes[slot] = tui.PaneColorSpec{
+				Border: p.Border,
+				Title:  p.Title,
+				Badge:  p.Badge,
+			}
+		}
+	}
 	if theme == "" {
 		theme = cfg.Theme
 	}
@@ -253,8 +265,27 @@ func tuiOptions(cfg config.Config, theme string, st core.Store, l core.Launcher)
 		Themes:   themes,
 		Layout: tui.Layout{
 			PreviewRatio:   cfg.Layout.PreviewRatio,
+			HidePreview:    !cfg.Layout.ShowPreview,
 			LivePanes:      cfg.Layout.LivePanes,
+			LiveLayout:     cfg.Layout.LiveLayout,
 			GroupByProject: cfg.Layout.GroupByProject,
+			PaneColorMode:  cfg.Layout.PaneColorMode,
+			PaneColors:     slices.Clone(cfg.Layout.PaneColors),
+			Panes:          panes,
+		},
+		Typography: tui.Typography{
+			Glyphs:     cfg.Typography.Glyphs,
+			Borders:    cfg.Typography.Borders,
+			Density:    cfg.Typography.Density,
+			TabStyle:   cfg.Typography.TabStyle,
+			NoItalic:   !cfg.Typography.Italic,
+			NoMarkdown: !cfg.Typography.Markdown,
+		},
+		StatusLine: tui.StatusLine{
+			Enabled:       cfg.StatusLine.Enabled,
+			ShowResources: cfg.StatusLine.ShowResources,
+			ShowBurnRate:  cfg.StatusLine.ShowBurnRate,
+			ShowSelfMem:   cfg.StatusLine.ShowSelfMem,
 		},
 		Keys: cfg.Keys,
 	}
@@ -262,4 +293,99 @@ func tuiOptions(cfg config.Config, theme string, st core.Store, l core.Launcher)
 		o.Ready = r.Ready()
 	}
 	return o
+}
+
+// tuiOptionsWithSave builds UI options like tuiOptions and wires SaveSettings
+// to persist appearance changes back to the loaded config file.
+func tuiOptionsWithSave(loaded loadedConfig, flagTheme string, st core.Store, l core.Launcher) tui.Options {
+	o := tuiOptions(loaded.Config, flagTheme, st, l)
+	o.SaveSettings = func(saved tui.SavedSettings) error {
+		base, err := config.Load(loaded.path)
+		if err != nil {
+			return err
+		}
+		updated := mergeSavedSettings(base, saved)
+		if flagTheme != "" && saved.Theme == flagTheme {
+			updated.Theme = base.Theme
+		}
+		return config.Save(loaded.path, updated)
+	}
+	return o
+}
+
+func mergeSavedSettings(cfg config.Config, saved tui.SavedSettings) config.Config {
+	def := config.Default()
+
+	previewRatio := saved.Layout.PreviewRatio
+	if previewRatio == 0 {
+		previewRatio = def.Layout.PreviewRatio
+	}
+	livePanes := saved.Layout.LivePanes
+	if livePanes == 0 {
+		livePanes = def.Layout.LivePanes
+	}
+	liveLayout := saved.Layout.LiveLayout
+	if liveLayout == "" {
+		liveLayout = def.Layout.LiveLayout
+	}
+	paneColorMode := saved.Layout.PaneColorMode
+	if paneColorMode == "" {
+		paneColorMode = def.Layout.PaneColorMode
+	}
+
+	var panes map[string]config.PaneColors
+	if len(saved.Layout.Panes) > 0 {
+		panes = make(map[string]config.PaneColors, len(saved.Layout.Panes))
+		for slot, p := range saved.Layout.Panes {
+			panes[slot] = config.PaneColors{
+				Border: p.Border,
+				Title:  p.Title,
+				Badge:  p.Badge,
+			}
+		}
+	}
+
+	glyphs := saved.Typography.Glyphs
+	if glyphs == "" {
+		glyphs = def.Typography.Glyphs
+	}
+	borders := saved.Typography.Borders
+	if borders == "" {
+		borders = def.Typography.Borders
+	}
+	density := saved.Typography.Density
+	if density == "" {
+		density = def.Typography.Density
+	}
+	tabStyle := saved.Typography.TabStyle
+	if tabStyle == "" {
+		tabStyle = def.Typography.TabStyle
+	}
+
+	cfg.Theme = saved.Theme
+	cfg.Layout = config.Layout{
+		PreviewRatio:   previewRatio,
+		ShowPreview:    !saved.Layout.HidePreview,
+		LivePanes:      livePanes,
+		LiveLayout:     liveLayout,
+		GroupByProject: saved.Layout.GroupByProject,
+		PaneColorMode:  paneColorMode,
+		PaneColors:     slices.Clone(saved.Layout.PaneColors),
+		Panes:          panes,
+	}
+	cfg.Typography = config.Typography{
+		Glyphs:   glyphs,
+		Borders:  borders,
+		Density:  density,
+		TabStyle: tabStyle,
+		Italic:   !saved.Typography.NoItalic,
+		Markdown: !saved.Typography.NoMarkdown,
+	}
+	cfg.StatusLine = config.StatusLine{
+		Enabled:       saved.StatusLine.Enabled,
+		ShowResources: saved.StatusLine.ShowResources,
+		ShowBurnRate:  saved.StatusLine.ShowBurnRate,
+		ShowSelfMem:   saved.StatusLine.ShowSelfMem,
+	}
+	return cfg
 }

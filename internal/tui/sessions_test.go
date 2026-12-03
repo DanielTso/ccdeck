@@ -177,7 +177,7 @@ func TestSortScopeGroup(t *testing.T) {
 
 func TestGroupByProjectOption(t *testing.T) {
 	h := newHarness(t, 120, 35, func(o *Options) { o.Layout.GroupByProject = true })
-	if !h.sessions().group || h.sessions().rows[0].s != nil {
+	if !h.m.env.layout.GroupByProject || h.sessions().rows[0].s != nil {
 		t.Fatal("Layout.GroupByProject did not start grouped")
 	}
 }

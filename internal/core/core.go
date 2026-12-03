@@ -95,15 +95,24 @@ type RateLimit struct {
 	Period      string    `json:"period,omitempty"` // spend only: daily, weekly, monthly
 }
 
+// Resources is the live operating-system footprint of a session's process tree
+// (the agent process plus any child tool or subagent processes).
+type Resources struct {
+	CPUPercent float64 `json:"cpuPercent"` // summed across cores (e.g. 100 = 1 full core)
+	RSSBytes   int64   `json:"rssBytes"`   // resident memory in bytes
+	ProcCount  int     `json:"procCount"`  // processes in the session's tree
+}
+
 // Live describes the running process that owns a session.
 type Live struct {
-	PID         int       `json:"pid"`
-	Name        string    `json:"name"`
-	Kind        string    `json:"kind"` // "interactive", or a background kind
-	Status      Status    `json:"status"`
-	WaitingFor  string    `json:"waitingFor,omitempty"` // e.g. "approve Bash: go test ./..."
-	StartedAt   time.Time `json:"startedAt"`
-	StatusSince time.Time `json:"statusSince"`
+	PID         int        `json:"pid"`
+	Name        string     `json:"name"`
+	Kind        string     `json:"kind"` // "interactive", or a background kind
+	Status      Status     `json:"status"`
+	WaitingFor  string     `json:"waitingFor,omitempty"` // e.g. "approve Bash: go test ./..."
+	StartedAt   time.Time  `json:"startedAt"`
+	StatusSince time.Time  `json:"statusSince"`
+	Resources   *Resources `json:"resources,omitempty"`
 }
 
 // Subagent is one agent a session delegated work to.
@@ -188,6 +197,27 @@ func (s Session) ContextPercent() (float64, bool) {
 		p = 100
 	}
 	return p, true
+}
+
+// BurnRate returns the session's fresh-token burn rate in tokens per minute
+// over the given window ending at now. Returns 0 if window <= 0 or no samples
+// fall within the window.
+func (s Session) BurnRate(now time.Time, window time.Duration) int64 {
+	if window <= 0 || len(s.Recent) == 0 {
+		return 0
+	}
+	cutoff := now.Add(-window)
+	var sum int64
+	for _, smp := range s.Recent {
+		if !smp.Time.Before(cutoff) && !smp.Time.After(now.Add(time.Minute)) {
+			sum += smp.Tokens
+		}
+	}
+	mins := window.Minutes()
+	if mins <= 0 {
+		return 0
+	}
+	return int64(float64(sum) / mins)
 }
 
 // EntryKind classifies a line of the conversation as shown to the user.

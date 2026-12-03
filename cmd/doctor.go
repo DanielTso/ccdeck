@@ -55,7 +55,7 @@ Run it first when Claude Code or Antigravity CLI changes a file format.`,
 			if err := doctorAgyDir(cmd.Context(), w, s, cfg.Config); err != nil {
 				return err
 			}
-			doctorEnvironment(cmd.Context(), w, cfg)
+			doctorEnvironment(cmd.Context(), w, cfg, s)
 			_, _ = fmt.Fprintf(w, "\nExample config (save as %s):\n\n%s", tildePath(cfg.path), config.Example())
 			return nil
 		},
@@ -352,7 +352,7 @@ func plural(n int, one, many string) string {
 }
 
 // doctorEnvironment reports on what resuming needs and on the terminal.
-func doctorEnvironment(ctx context.Context, w io.Writer, cfg loadedConfig) {
+func doctorEnvironment(ctx context.Context, w io.Writer, cfg loadedConfig, s settings) {
 	row := func(k, format string, args ...any) {
 		_, _ = fmt.Fprintf(w, "%-17s %s\n", k, fmt.Sprintf(format, args...))
 	}
@@ -381,15 +381,25 @@ func doctorEnvironment(ctx context.Context, w io.Writer, cfg loadedConfig) {
 	} else {
 		row("agy", "%s", path)
 	}
+	l := newLauncher(cfg.Config, s)
+	target := l.DetectTabTarget()
 	mode := cfg.Resume.Mode
 	if mode == config.ModeAuto {
-		mode = config.ModeSuspend
-		if inTmux {
-			mode = config.ModeTmuxWindow
+		resolved := config.ModeSuspend
+		switch {
+		case inTmux:
+			resolved = config.ModeTmuxWindow
+		case target != "":
+			resolved = target
 		}
-		mode = "auto, which means " + mode + " here"
+		mode = "auto, which means " + resolved + " here"
 	}
 	row("resume mode", "%s", mode)
+	if target != "" {
+		row("tab launcher", "%s", target)
+	} else {
+		row("tab launcher", "none detected (set TMUX, WT_SESSION, WEZTERM_PANE or KITTY_LISTEN_ON for detached tabs)")
+	}
 
 	if cfg.found {
 		row("config", "%s", tildePath(cfg.path))

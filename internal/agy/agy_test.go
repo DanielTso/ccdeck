@@ -1138,3 +1138,214 @@ func TestLiveSessionDetection(t *testing.T) {
 		waitStatus(core.StatusEnded)
 	})
 }
+
+type fakeResourceSampler struct {
+	res *core.Resources
+}
+
+func (f fakeResourceSampler) Sample(int) *core.Resources {
+	if f.res == nil {
+		return nil
+	}
+	cp := *f.res
+	return &cp
+}
+
+func TestModelContextWindowLookup(t *testing.T) {
+	tests := []struct {
+		model string
+		want  int64
+	}{
+		{"gemini-4-neon-medium", 1_048_576},
+		{"gemini-3-pro", 1_048_576},
+		{"gemini-2.5-pro", 1_048_576},
+		{"gemini-2.0-flash", 1_048_576},
+		{"gemini-1.5-pro-002", 1_048_576},
+		{"gemini-1.5-flash", 1_048_576},
+		{"claude-opus-4-6", 200_000},
+		{"claude-opus-5", 200_000},
+		{"claude-sonnet-4-5", 200_000},
+		{"claude-haiku-4-5", 200_000},
+		{"claude-3-7-sonnet", 200_000},
+		{"claude-3-5-haiku", 200_000},
+		{"unknown-model", 0},
+		{"", 0},
+	}
+	for _, tt := range tests {
+		if got := contextWindow(tt.model); got != tt.want {
+			t.Errorf("contextWindow(%q) = %d, want %d", tt.model, got, tt.want)
+		}
+	}
+
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	writeTranscript(t, dir, "gem-sess",
+		mustJSON(t, map[string]any{
+			"source":            "MODEL",
+			"type":              "PLANNER_RESPONSE",
+			"created_at":        base.Format(time.RFC3339),
+			"model":             "gemini-4-neon-medium",
+			"input_tokens":      524_288,
+			"cache_read_tokens": 0,
+			"output_tokens":     100,
+			"content":           "ok",
+		}),
+	)
+	s, err := newStore(Options{AgyDir: dir}, tuning{noWatch: true, poll: time.Hour})
+	if err != nil {
+		t.Fatalf("newStore: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	waitReady(t, s)
+
+	sess, ok := s.Session("gem-sess")
+	if !ok {
+		t.Fatal("gem-sess not found")
+	}
+	if sess.ContextWindow != 1_048_576 {
+		t.Fatalf("ContextWindow = %d, want 1048576", sess.ContextWindow)
+	}
+	pct, ok := sess.ContextPercent()
+	if !ok || pct != 50 {
+		t.Fatalf("ContextPercent() = (%v, %v), want (50, true)", pct, ok)
+	}
+}
+
+func TestCloneSessionDeepCopiesResources(t *testing.T) {
+	orig := core.Session{
+		ID: "s1",
+		Live: &core.Live{
+			PID:       123,
+			Resources: &core.Resources{CPUPercent: 12.5, RSSBytes: 4096, ProcCount: 2},
+		},
+	}
+	cloned := cloneSession(orig)
+	cloned.Live.Resources.CPUPercent = 99.9
+	cloned.Live.Resources.RSSBytes = 1
+	cloned.Live.Resources.ProcCount = 99
+
+	if orig.Live.Resources.CPUPercent != 12.5 || orig.Live.Resources.RSSBytes != 4096 || orig.Live.Resources.ProcCount != 2 {
+		t.Fatalf("mutating clone modified original Resources: %+v", orig.Live.Resources)
+	}
+}
+
+func TestStorePopulatesResourcesAndSubagentEntries(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	writeTranscript(t, dir, "parent-1",
+		mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": base.Format(time.RFC3339),
+			"content":    "delegate",
+		}),
+		mustJSON(t, map[string]any{
+			"source":        "MODEL",
+			"type":          "PLANNER_RESPONSE",
+			"created_at":    base.Add(time.Second).Format(time.RFC3339),
+			"model":         "gemini-4-neon-medium",
+			"input_tokens":  100,
+			"output_tokens": 50,
+			"content":       "delegating",
+		}),
+	)
+	writeTranscript(t, dir, "sub-1",
+		mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": base.Add(2 * time.Second).Format(time.RFC3339),
+			"content":    "sub prompt",
+		}),
+		mustJSON(t, map[string]any{
+			"source":        "MODEL",
+			"type":          "PLANNER_RESPONSE",
+			"created_at":    base.Add(3 * time.Second).Format(time.RFC3339),
+			"model":         "gemini-4-neon-medium",
+			"input_tokens":  20,
+			"output_tokens": 10,
+			"content":       "sub answer",
+		}),
+	)
+	writeSubagentMeta(t, dir, "parent-1", "sub-1.json", map[string]any{
+		"conversationId": "sub-1",
+		"subagentDescriptor": map[string]any{
+			"typeName": "research",
+			"role":     "Explorer",
+		},
+	})
+
+	// Symlinked conversation directory must still be rejected by Entries.
+	outsideDir := t.TempDir()
+	outsideLogs := filepath.Join(outsideDir, ".system_generated", "logs")
+	if err := os.MkdirAll(outsideLogs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideLogs, "transcript.jsonl"), []byte(`{"type":"USER_INPUT","content":"leak"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(Paths{Dir: dir}.BrainDir(), "sym-sub")); err != nil {
+		t.Fatal(err)
+	}
+
+	clock := &fakeClock{now: base.Add(5 * time.Second)}
+	procs := &fakeProcessFinder{proc: agyProcess{PID: 555, Name: "agy"}, ok: true}
+	res := fakeResourceSampler{res: &core.Resources{CPUPercent: 33.3, RSSBytes: 8192, ProcCount: 3}}
+
+	s, err := newStore(Options{AgyDir: dir}, tuning{
+		noWatch:   true,
+		poll:      time.Hour,
+		procs:     procs,
+		resources: res,
+		now:       clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("newStore: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	waitReady(t, s)
+
+	// Subagent should not be a top-level session, but Live.Resources is populated on parent-1.
+	if _, ok := s.Session("sub-1"); ok {
+		t.Fatal("sub-1 should not be a top-level session")
+	}
+	parent, ok := s.Session("parent-1")
+	if !ok || parent.Live == nil || parent.Live.Resources == nil {
+		t.Fatalf("parent-1 Live.Resources missing: %+v", parent.Live)
+	}
+	if parent.Live.Resources.CPUPercent != 33.3 || parent.Live.Resources.RSSBytes != 8192 || parent.Live.Resources.ProcCount != 3 {
+		t.Fatalf("parent-1 Resources = %+v", parent.Live.Resources)
+	}
+	// Snapshot isolation on Resources.
+	parent.Live.Resources.CPUPercent = 0
+	fresh, _ := s.Session("parent-1")
+	if fresh.Live.Resources.CPUPercent != 33.3 {
+		t.Fatalf("snapshot mutation reached store: %+v", fresh.Live.Resources)
+	}
+
+	// Subagent Entries(id, limit) must succeed.
+	subEnts, err := s.Entries("sub-1", 0)
+	if err != nil || len(subEnts) != 2 || subEnts[0].Text != "sub prompt" || subEnts[1].Text != "sub answer" {
+		t.Fatalf("Entries(sub-1) = %+v, err=%v", subEnts, err)
+	}
+	limited, err := s.Entries("sub-1", 1)
+	if err != nil || len(limited) != 1 || limited[0].Text != "sub answer" {
+		t.Fatalf("Entries(sub-1, 1) = %+v, err=%v", limited, err)
+	}
+
+	// Uncached regular-file transcript added after initial scan also resolves via TranscriptPath fallback.
+	writeTranscript(t, dir, "late-sub",
+		mustJSON(t, map[string]any{"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "late"}),
+	)
+	lateEnts, err := s.Entries("late-sub", 0)
+	if err != nil || len(lateEnts) != 1 || lateEnts[0].Text != "late" {
+		t.Fatalf("Entries(late-sub) = %+v, err=%v", lateEnts, err)
+	}
+
+	// Traversal and symlinked dirs must return ErrUnknownSession.
+	for _, bad := range []string{"", ".", "..", "../parent-1", "a/b", `a\b`, "sym-sub"} {
+		if _, err := s.Entries(bad, 0); !errors.Is(err, ErrUnknownSession) {
+			t.Errorf("Entries(%q) err = %v, want ErrUnknownSession", bad, err)
+		}
+	}
+}

@@ -779,3 +779,98 @@ func TestCloseDuringScanIsPromptAndCaches(t *testing.T) {
 		t.Errorf("big session has %d messages after resuming, want 10000", got)
 	}
 }
+
+type fakeSampler struct {
+	mu  sync.Mutex
+	res map[int]*core.Resources
+}
+
+func (f *fakeSampler) set(pid int, r *core.Resources) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.res == nil {
+		f.res = map[int]*core.Resources{}
+	}
+	f.res[pid] = r
+}
+
+func (f *fakeSampler) Sample(pid int) *core.Resources {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := f.res[pid]
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
+func TestSubagentEntries(t *testing.T) {
+	e := newEnv(t)
+	seed(t, e)
+	s := e.open()
+
+	es, err := s.Entries("x1", 0)
+	if err != nil {
+		t.Fatalf("Entries(x1) err = %v", err)
+	}
+	if len(es) != 1 || es[0].Text != "done" {
+		t.Fatalf("Entries(x1) = %+v, want 1 entry 'done'", es)
+	}
+
+	// Appending to the subagent transcript is reflected on subsequent Entries calls.
+	e.append("projects/-home-user-widgets/"+sessA+"/subagents/workflows/run1/agent-x1.jsonl",
+		subagentLine(t, t0.Add(3*time.Second), "msg_s2", 10, 2))
+	es, err = s.Entries("x1", 0)
+	if err != nil || len(es) != 2 {
+		t.Fatalf("Entries(x1) after append = %+v, err=%v", es, err)
+	}
+	limited, err := s.Entries("x1", 1)
+	if err != nil || len(limited) != 1 {
+		t.Fatalf("Entries(x1, 1) = %+v, err=%v", limited, err)
+	}
+	if _, err := s.Entries("no-such-subagent", 0); !errors.Is(err, ErrUnknownSession) {
+		t.Fatalf("Entries(unknown) err = %v, want ErrUnknownSession", err)
+	}
+}
+
+func TestLiveResourcesAndSnapshotIsolation(t *testing.T) {
+	e := newEnv(t)
+	seed(t, e)
+	fs := &fakeSampler{}
+	fs.set(701, &core.Resources{CPUPercent: 15.5, RSSBytes: 64 << 20, ProcCount: 2})
+	s := e.openWith(func(tn *tuning) {
+		tn.sampler = fs
+	})
+
+	e.write("sessions/701.json", registryFile(t, 701, sessA, "busy", "", time.Now()))
+	waitFor(t, "live resources", func() bool {
+		live := session(t, s, sessA).Live
+		return live != nil && live.Resources != nil && live.Resources.ProcCount == 2
+	})
+
+	// Snapshot mutation must not leak back into the store.
+	snap, _ := s.Session(sessA)
+	snap.Live.Resources.CPUPercent = 999
+	snap.Live.Resources.ProcCount = 99
+	fresh, _ := s.Session(sessA)
+	if fresh.Live.Resources.CPUPercent != 15.5 || fresh.Live.Resources.ProcCount != 2 {
+		t.Fatalf("Session() snapshot mutation leaked: %+v", fresh.Live.Resources)
+	}
+	for _, item := range s.Sessions() {
+		if item.ID == sessA {
+			item.Live.Resources.RSSBytes = 1
+		}
+	}
+	fresh2, _ := s.Session(sessA)
+	if fresh2.Live.Resources.RSSBytes != 64<<20 {
+		t.Fatalf("Sessions() snapshot mutation leaked: %+v", fresh2.Live.Resources)
+	}
+
+	// Updating sampler changes live resources on the next poll tick.
+	fs.set(701, &core.Resources{CPUPercent: 42.0, RSSBytes: 128 << 20, ProcCount: 4})
+	waitFor(t, "updated resources on poll", func() bool {
+		r := session(t, s, sessA).Live.Resources
+		return r != nil && r.CPUPercent == 42.0 && r.ProcCount == 4
+	})
+}

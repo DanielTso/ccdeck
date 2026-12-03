@@ -354,3 +354,43 @@ func TestMeterAndLimits(t *testing.T) {
 		t.Errorf("after a reset Limits = %+v", limits)
 	}
 }
+
+func TestLiveResourcesPopulateAndFluctuate(t *testing.T) {
+	st, c := newTest(t, 5)
+	before := make(map[string]core.Resources)
+	for _, s := range st.Sessions() {
+		if s.Live == nil {
+			continue
+		}
+		if s.Live.Resources == nil || s.Live.Resources.RSSBytes <= 0 || s.Live.Resources.ProcCount < 1 {
+			t.Fatalf("live session %s missing valid Resources: %+v", s.ID, s.Live.Resources)
+		}
+		before[s.ID] = *s.Live.Resources
+	}
+	if len(before) == 0 {
+		t.Fatal("expected live demo sessions")
+	}
+
+	// Snapshot isolation on Live.Resources.
+	snap, _ := st.Session(specs[0].id)
+	snap.Live.Resources.CPUPercent = 999
+	snap.Live.Resources.RSSBytes = 1
+	again, _ := st.Session(specs[0].id)
+	if again.Live.Resources.CPUPercent == 999 || again.Live.Resources.RSSBytes == 1 {
+		t.Fatal("mutating snapshot Live.Resources reached store")
+	}
+
+	steps(st, c, 5)
+	changed := false
+	for _, s := range st.Sessions() {
+		if s.Live == nil || s.Live.Resources == nil {
+			continue
+		}
+		if prev, ok := before[s.ID]; ok && *s.Live.Resources != prev {
+			changed = true
+		}
+	}
+	if !changed {
+		t.Error("expected Live.Resources to fluctuate across steps")
+	}
+}

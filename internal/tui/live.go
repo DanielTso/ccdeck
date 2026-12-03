@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
@@ -31,12 +32,14 @@ type liveView struct {
 	w, h    int
 	visible bool
 
-	want     int      // panes the user asked for
-	assigned []string // session id per pane wanted, in pane order; no blanks
-	slots    []string // the panes on screen: assigned, as many as fit
-	focus    int      // index into slots
-	focusID  string   // the focused session, which focus follows
-	zoom     bool
+	assigned    []string // session id per pane wanted, in pane order; no blanks
+	slots       []string // the panes on screen: assigned, as many as fit
+	focus       int      // index into slots
+	focusID     string   // the focused session, which focus follows
+	zoom        bool
+	pinned      map[string]bool
+	lastClickID string
+	lastClickAt time.Time
 
 	panes   map[string]*livePane
 	nextSeq int
@@ -72,10 +75,17 @@ const (
 
 func newLiveView(e *env) *liveView {
 	return &liveView{
-		env:   e,
-		want:  e.layout.LivePanes,
-		panes: map[string]*livePane{},
+		env:    e,
+		pinned: map[string]bool{},
+		panes:  map[string]*livePane{},
 	}
+}
+
+func (v *liveView) wantPanes() int {
+	if v.env.layout.LivePanes <= 0 {
+		return defaultLivePanes
+	}
+	return min(v.env.layout.LivePanes, maxPanes)
 }
 
 func (v *liveView) paneState(id string) *livePane {
@@ -166,6 +176,15 @@ func (v *liveView) Update(msg tea.Msg) tea.Cmd {
 		return v.key(msg)
 	case tea.MouseClickMsg:
 		if i := v.paneAt(msg.X, msg.Y); i >= 0 {
+			id := v.slots[i]
+			now := v.env.now()
+			if i == v.focus && v.lastClickID == id && !v.lastClickAt.IsZero() && now.Sub(v.lastClickAt) <= 400*time.Millisecond {
+				v.lastClickID, v.lastClickAt = "", time.Time{}
+				if s, ok := v.env.session(id); ok {
+					return func() tea.Msg { return openTabMsg{id: s.ID, title: s.Title} }
+				}
+			}
+			v.lastClickID, v.lastClickAt = id, now
 			v.setFocus(i)
 		}
 	case tea.MouseWheelMsg:
@@ -204,24 +223,48 @@ func (v *liveView) key(msg tea.KeyPressMsg) tea.Cmd {
 	case key.Matches(msg, k.Zoom):
 		v.zoom = !v.zoom && n > 0
 	case key.Matches(msg, k.MorePanes):
-		if v.want >= maxPanes {
+		want := v.wantPanes()
+		if want >= maxPanes {
 			return nil
 		}
-		v.want++
-		if n := v.fit(v.want); n < v.want {
-			v.want = n
+		want++
+		if n := v.fit(want); n < want {
+			v.env.layout.LivePanes = n
 			return tea.Batch(v.reassign(), status("%d %s fit in this window", n, plural(n, "pane", "panes")))
 		}
+		v.env.layout.LivePanes = want
 		cmd := v.reassign()
-		if len(v.slots) < v.want {
-			return tea.Batch(cmd, status("Up to %d panes: one opens for each live session", v.want))
+		if len(v.slots) < want {
+			return tea.Batch(cmd, status("Up to %d panes: one opens for each live session", want))
 		}
 		return cmd
 	case key.Matches(msg, k.FewerPanes):
 		if len(v.slots) > 1 {
-			v.want = len(v.slots) - 1
+			v.env.layout.LivePanes = len(v.slots) - 1
 			return v.reassign()
 		}
+	case key.Matches(msg, k.LiveLayout):
+		v.env.layout.LiveLayout = cycleChoice(liveLayoutModes, v.env.layout.LiveLayout, 1)
+		return tea.Batch(v.reassign(), status("Layout: %s", v.env.layout.LiveLayout))
+	case key.Matches(msg, k.PinPane):
+		if s, ok := v.Selected(); ok {
+			v.pinned[s.ID] = !v.pinned[s.ID]
+			if v.pinned[s.ID] {
+				return status("Pinned %s", quote(s.Title))
+			}
+			delete(v.pinned, s.ID)
+			return status("Unpinned %s", quote(s.Title))
+		}
+	case key.Matches(msg, k.SwapLeft):
+		return v.swapFocused(-1)
+	case key.Matches(msg, k.SwapRight):
+		return v.swapFocused(1)
+	case key.Matches(msg, k.ShrinkSplit):
+		v.env.layout.PreviewRatio = clampPreviewRatio(v.env.layout.PreviewRatio - 0.05)
+		return func() tea.Msg { return layoutChangedMsg{} }
+	case key.Matches(msg, k.GrowSplit):
+		v.env.layout.PreviewRatio = clampPreviewRatio(v.env.layout.PreviewRatio + 0.05)
+		return func() tea.Msg { return layoutChangedMsg{} }
 	case key.Matches(msg, k.Resume):
 		if s, ok := v.Selected(); ok {
 			return resumeOrFocus(v.env, s)
@@ -292,9 +335,10 @@ func (v *liveView) assign() {
 	for i := range v.env.sessions {
 		byID[v.env.sessions[i].ID] = &v.env.sessions[i]
 	}
+	want := v.wantPanes()
 	v.assigned = slices.DeleteFunc(v.assigned, func(id string) bool { return byID[id] == nil })
-	v.trim(v.want)
-	fit := v.fit(v.want)
+	v.trim(want)
+	fit := v.fit(want)
 	for _, s := range v.unassigned() {
 		if !v.place(s.ID, fit, byID) {
 			break
@@ -318,15 +362,52 @@ func (v *liveView) assign() {
 	}
 }
 
-// trim cuts the assignment to n panes, keeping the focused session.
+// trim cuts the assignment to n panes, keeping the focused and pinned sessions.
 func (v *liveView) trim(n int) {
 	if len(v.assigned) <= n {
 		return
 	}
-	if f := slices.Index(v.assigned, v.focusID); f >= n && n > 0 {
-		v.assigned[n-1] = v.focusID
+	if n <= 0 {
+		v.assigned = v.assigned[:0]
+		return
+	}
+	if f := slices.Index(v.assigned, v.focusID); f >= n {
+		v.assigned[n-1], v.assigned[f] = v.assigned[f], v.assigned[n-1]
+	}
+	// Keep pinned sessions within the kept prefix where possible.
+	for i := n; i < len(v.assigned); i++ {
+		if !v.pinned[v.assigned[i]] {
+			continue
+		}
+		for j := n - 1; j >= 0; j-- {
+			id := v.assigned[j]
+			if id != v.focusID && !v.pinned[id] {
+				v.assigned[j], v.assigned[i] = v.assigned[i], v.assigned[j]
+				break
+			}
+		}
 	}
 	v.assigned = v.assigned[:n]
+}
+
+func (v *liveView) swapFocused(dir int) tea.Cmd {
+	n := len(v.slots)
+	if n < 2 {
+		return nil
+	}
+	other := v.focus + dir
+	if other < 0 || other >= n {
+		return nil
+	}
+	aID, bID := v.slots[v.focus], v.slots[other]
+	v.slots[v.focus], v.slots[other] = bID, aID
+	ia := slices.Index(v.assigned, aID)
+	ib := slices.Index(v.assigned, bID)
+	if ia >= 0 && ib >= 0 {
+		v.assigned[ia], v.assigned[ib] = v.assigned[ib], v.assigned[ia]
+	}
+	v.setFocus(other)
+	return nil
 }
 
 // shown is which panes of the assignment are on screen when n fit: the
@@ -356,7 +437,7 @@ func (v *liveView) place(id string, fit int, byID map[string]*core.Session) bool
 		v.assigned[i] = id
 		return true
 	}
-	if len(v.assigned) < v.want {
+	if len(v.assigned) < v.wantPanes() {
 		v.assigned = append(v.assigned, id)
 		return true
 	}
@@ -374,12 +455,12 @@ func (v *liveView) place(id string, fit int, byID map[string]*core.Session) bool
 }
 
 // endedPane is the pane among panes whose session ended longest ago, never
-// the focused one, or -1.
+// the focused or a pinned one, or -1.
 func (v *liveView) endedPane(panes []int, byID map[string]*core.Session) int {
 	best := -1
 	for _, i := range panes {
 		s := byID[v.assigned[i]]
-		if s.ID == v.focusID || s.Live != nil {
+		if s.ID == v.focusID || s.Live != nil || v.pinned[s.ID] {
 			continue
 		}
 		if best < 0 || s.LastActivity.Before(byID[v.assigned[best]].LastActivity) {
@@ -467,8 +548,23 @@ func arrange(n, w, h int) (gridShape, bool) {
 
 // fit is how many of want panes fit, at least one.
 func (v *liveView) fit(want int) int {
+	if want <= 1 {
+		return 1
+	}
+	gh := v.gridH()
+	switch v.env.layout.LiveLayout {
+	case "columns":
+		return min(want, max(v.w/28, 1))
+	case "rows":
+		return min(want, max(gh/6, 1))
+	case "main-side":
+		if v.w < 52 {
+			return 1
+		}
+		return min(want, 1+max(gh/6, 1))
+	}
 	for n := want; n > 1; n-- {
-		if _, ok := arrange(n, v.w, v.gridH()); ok {
+		if _, ok := arrange(n, v.w, gh); ok {
 			return n
 		}
 	}
@@ -484,19 +580,58 @@ func (v *liveView) rects() []rect {
 	if n == 0 {
 		return nil
 	}
+	gh := v.gridH()
 	if v.zoom {
 		out := make([]rect, n)
-		out[v.focus] = rect{0, 0, v.w, v.gridH()}
+		out[v.focus] = rect{0, 0, v.w, gh}
 		return out
 	}
-	g, ok := arrange(n, v.w, v.gridH())
+	switch v.env.layout.LiveLayout {
+	case "columns":
+		out := make([]rect, n)
+		for i := range n {
+			x0, x1 := v.w*i/n, v.w*(i+1)/n
+			out[i] = rect{x0, 0, x1 - x0, gh}
+		}
+		return out
+	case "rows":
+		out := make([]rect, n)
+		for i := range n {
+			y0, y1 := gh*i/n, gh*(i+1)/n
+			out[i] = rect{0, y0, v.w, y1 - y0}
+		}
+		return out
+	case "main-side":
+		if n == 1 {
+			return []rect{{0, 0, v.w, gh}}
+		}
+		ratio := v.env.layout.PreviewRatio
+		if ratio == 0 {
+			ratio = defaultPreviewRatio
+		}
+		mainW := int(math.Round(float64(v.w) * ratio))
+		if v.w >= 48 {
+			mainW = min(max(mainW, 24), v.w-24)
+		} else {
+			mainW = v.w / 2
+		}
+		out := make([]rect, n)
+		out[0] = rect{0, 0, mainW, gh}
+		side := n - 1
+		for i := range side {
+			y0, y1 := gh*i/side, gh*(i+1)/side
+			out[i+1] = rect{mainW, y0, v.w - mainW, y1 - y0}
+		}
+		return out
+	}
+	g, ok := arrange(n, v.w, gh)
 	if !ok {
 		g = gridShape{1, n}
 	}
 	out := make([]rect, 0, n)
 	for r := range g.rows {
 		inRow := min(g.cols, n-r*g.cols)
-		y0, y1 := v.gridH()*r/g.rows, v.gridH()*(r+1)/g.rows
+		y0, y1 := gh*r/g.rows, gh*(r+1)/g.rows
 		for c := range inRow {
 			x0, x1 := v.w*c/inRow, v.w*(c+1)/inRow
 			out = append(out, rect{x0, y0, x1 - x0, y1 - y0})
@@ -556,7 +691,7 @@ func (v *liveView) View() string {
 	if len(v.slots) == 0 && len(lines) > 0 {
 		lines[len(lines)/2] = v.centred(v.env.st.muted.Render("No live sessions right now."))
 		if j := len(lines)/2 + 1; j < len(lines) {
-			lines[j] = v.centred(v.env.st.faint.Render("A pane opens for each claude session as it starts."))
+			lines[j] = v.centred(v.env.st.faint.Render("A pane opens for each claude or agy session as it starts."))
 		}
 	}
 	lines = append(lines, v.strip())
@@ -569,29 +704,21 @@ func (v *liveView) centred(s string) string {
 	return strings.Repeat(" ", max((v.w-width(s))/2, 0)) + s
 }
 
-// border is a box-drawing set. The shape carries meaning on its own, so
-// focus and waiting do not depend on colour: heavy for the focused pane,
-// double for a session waiting on the user.
-type border struct{ tl, tr, bl, br, h, v string }
-
-var (
-	borderRound  = border{"╭", "╮", "╰", "╯", "─", "│"}
-	borderHeavy  = border{"┏", "┓", "┗", "┛", "━", "┃"}
-	borderDouble = border{"╔", "╗", "╚", "╝", "═", "║"}
-)
-
 // pane renders pane i in exactly h lines of w cells.
 func (v *liveView) pane(i, w, h int) []string {
 	st := v.env.st
+	g := st.glyphSet()
 	s, ok := v.env.session(v.slots[i])
 	p := v.panes[s.ID]
 	focused := i == v.focus
-	b, bs := borderRound, st.faint
-	switch {
-	case ok && s.Status() == core.StatusWaiting:
-		b, bs = borderDouble, st.statusStyle(core.StatusWaiting)
-	case focused:
-		b, bs = borderHeavy, lipgloss.NewStyle().Foreground(st.theme.borderFocused)
+	chrome := st.paneChrome("live_"+itoa(i+1), i, s, focused)
+	b, bs := chrome.border, chrome.borderStyle
+	if !ok {
+		b = st.borderNormal
+		if b.h == "" {
+			b = borderRound
+		}
+		bs = st.faint
 	}
 	iw, ih := max(w-2, 0), max(h-2, 0)
 
@@ -599,9 +726,15 @@ func (v *liveView) pane(i, w, h int) []string {
 	if focused {
 		label = " ▶" + itoa(i+1) + " "
 	}
-	top := bs.Render(label)
+	if ok && v.pinned[s.ID] {
+		label += g.pin + " "
+	}
+	top := chrome.titleStyle.Render(label)
+	if !ok {
+		top = bs.Render(label)
+	}
 	if ok {
-		top += v.paneBadge(s) + " "
+		top += v.paneBadge(s, chrome.badgeStyle) + " "
 	}
 	var bottom string
 	if ok {
@@ -668,17 +801,18 @@ func edgeRight(label, h string, bs lipgloss.Style, w int) string {
 // paneBadge is the status for a pane's top edge. Waiting is shown in
 // reverse video with the word in capitals, so it stands out without
 // colour.
-func (v *liveView) paneBadge(s core.Session) string {
+func (v *liveView) paneBadge(s core.Session, badgeStyle lipgloss.Style) string {
 	st := v.env.st
+	g := st.glyphSet()
 	now := v.env.now()
 	switch s.Status() {
 	case core.StatusWaiting:
-		return st.statusStyle(core.StatusWaiting).Reverse(true).Render(" ◆ WAITING ") +
+		return st.statusStyle(core.StatusWaiting).Reverse(true).Render(" "+g.waiting+" WAITING ") +
 			st.statusStyle(core.StatusWaiting).Render(" "+since(now, s.Live.StatusSince))
 	case core.StatusEnded:
 		return st.badge(core.StatusEnded) + st.muted.Render(" "+ago(now, s.LastActivity))
 	}
-	return st.badge(s.Status()) + st.muted.Render(" "+since(now, s.Live.StatusSince))
+	return badgeStyle.Render(g.status(s.Status())+" "+statusWord(s.Status())) + st.muted.Render(" "+since(now, s.Live.StatusSince))
 }
 
 // paneHead is the title, the facts line and, for a waiting session, what
@@ -695,6 +829,16 @@ func (v *liveView) paneHead(s core.Session, w int) []string {
 	}
 	facts += sep + st.gaugeInline(s) + sep + st.muted.Render(fmtCost(s.CostKind, s.CostUSD))
 	head := []string{st.bold.Render(truncate(oneLine(s.Title), w)), truncate(facts, w)}
+	if s.Live != nil && s.Live.Resources != nil && w >= 24 {
+		r := s.Live.Resources
+		g := st.glyphSet()
+		res := st.muted.Render(g.cpu+" ") + st.text.Render(strings.TrimSpace(formatCPU(r.CPUPercent))) +
+			sep + st.muted.Render(g.ram+" ") + st.text.Render(strings.TrimSpace(formatBytesMB(r.RSSBytes)))
+		if burn := s.BurnRate(v.env.now(), 5*time.Minute); burn > 0 {
+			res += sep + st.text.Render(strings.TrimSpace(formatBurnRate(burn)))
+		}
+		head = append(head, truncate(res, w))
+	}
 	if s.Status() == core.StatusWaiting {
 		what := oneLine(s.Live.WaitingFor)
 		if what == "" {
@@ -702,7 +846,7 @@ func (v *liveView) paneHead(s core.Session, w int) []string {
 		}
 		head = append(head, st.statusStyle(core.StatusWaiting).Render(truncate("▶ needs you: "+what, w)))
 	}
-	return append(head, st.faint.Render(strings.Repeat("─", max(w, 0))))
+	return append(head, st.faint.Render(strings.Repeat(st.glyphSet().rule, max(w, 0))))
 }
 
 // strip is the line under the grid: the pane count and the live sessions
@@ -720,16 +864,17 @@ func (v *liveView) strip() string {
 		left += st.muted.Render(" · zoomed")
 	}
 	if live == 0 {
-		return left + st.muted.Render(" · live sessions appear here when claude runs")
+		return left + st.muted.Render(" · live sessions appear here when claude or agy runs")
 	}
 	off := v.offscreen()
 	if len(off) == 0 {
 		return left
 	}
+	g := st.glyphSet()
 	parts := []string{st.muted.Render(itoa(len(off)) + " without a pane:")}
 	for _, s := range off {
 		if s.Status() == core.StatusWaiting {
-			parts = append(parts, st.statusStyle(core.StatusWaiting).Reverse(true).Render(" ◆ WAITING ")+" "+
+			parts = append(parts, st.statusStyle(core.StatusWaiting).Reverse(true).Render(" "+g.waiting+" WAITING ")+" "+
 				st.statusStyle(core.StatusWaiting).Render(truncate(oneLine(s.Title), 32)))
 		} else {
 			parts = append(parts, st.mark(s.Status())+" "+st.text.Render(truncate(oneLine(s.Title), 24)))

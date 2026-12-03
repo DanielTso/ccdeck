@@ -71,8 +71,34 @@ theme = "mine"
 
 [layout]
 preview_ratio = 0.4
+show_preview = false
 live_panes = 6
+live_layout = "grid"
 group_by_project = true
+pane_color_mode = "by-source"
+pane_colors = ["#112233", "240"]
+
+[layout.panes.list]
+border = "#abc"
+
+[layout.panes.live_1]
+border = "#ff8800"
+title = "#ffffff"
+badge = "42"
+
+[typography]
+glyphs = "nerd"
+borders = "sharp"
+density = "comfortable"
+tab_style = "bracket"
+italic = false
+markdown = false
+
+[status_line]
+enabled = false
+show_resources = false
+show_burn_rate = false
+show_self_mem = true
 
 [resume]
 mode = "tmux-split"
@@ -101,8 +127,34 @@ cache_read = 0.15
 		t.Fatal(err)
 	}
 	want := Config{
-		Theme:  "mine",
-		Layout: Layout{PreviewRatio: 0.4, LivePanes: 6, GroupByProject: true},
+		Theme: "mine",
+		Layout: Layout{
+			PreviewRatio:   0.4,
+			ShowPreview:    false,
+			LivePanes:      6,
+			LiveLayout:     LiveGrid,
+			GroupByProject: true,
+			PaneColorMode:  PaneColorBySource,
+			PaneColors:     []string{"#112233", "240"},
+			Panes: map[string]PaneColors{
+				"list":   {Border: "#abc"},
+				"live_1": {Border: "#ff8800", Title: "#ffffff", Badge: "42"},
+			},
+		},
+		Typography: Typography{
+			Glyphs:   GlyphsNerd,
+			Borders:  BordersSharp,
+			Density:  DensityComfortable,
+			TabStyle: TabBracket,
+			Italic:   false,
+			Markdown: false,
+		},
+		StatusLine: StatusLine{
+			Enabled:       false,
+			ShowResources: false,
+			ShowBurnRate:  false,
+			ShowSelfMem:   true,
+		},
 		Resume: Resume{Mode: "tmux-split", Claude: "/opt/bin/claude", Agy: "/opt/bin/agy"},
 		Keys:   map[string][]string{"quit": {"q"}, "fork": {"f", "ctrl+f"}},
 		Themes: map[string]Theme{
@@ -172,6 +224,20 @@ func TestParseErrors(t *testing.T) {
 		{"negative price", "[prices.\"m.1\"]\noutput = -0.01\n", []string{`prices."m.1".output`}},
 		{"nan price", "[prices.m]\ninput = nan\n", []string{"prices.m.input"}},
 		{"infinite price", "[prices.m]\ncache_read = inf\n", []string{"prices.m.cache_read"}},
+		{"bad live_layout", "[layout]\nlive_layout = \"spiral\"\n", []string{"layout.live_layout", `"spiral"`}},
+		{"bad pane_color_mode", "[layout]\npane_color_mode = \"rainbow\"\n", []string{"layout.pane_color_mode", `"rainbow"`}},
+		{"bad pane_colors entry", "[layout]\npane_colors = [\"#fff\", \"blue\"]\n", []string{"layout.pane_colors[1]", `"blue"`}},
+		{"bad pane slot name", "[layout.panes.sidebar]\nborder = \"#fff\"\n", []string{"layout.panes.sidebar", "unknown pane slot"}},
+		{"bad pane slot live_0", "[layout.panes.live_0]\nborder = \"#fff\"\n", []string{"layout.panes.live_0", "unknown pane slot"}},
+		{"bad pane slot live_17", "[layout.panes.live_17]\nborder = \"#fff\"\n", []string{"layout.panes.live_17", "unknown pane slot"}},
+		{"bad pane slot live_01", "[layout.panes.live_01]\nborder = \"#fff\"\n", []string{"layout.panes.live_01", "unknown pane slot"}},
+		{"bad pane border color", "[layout.panes.preview]\nborder = \"red\"\n", []string{"layout.panes.preview.border", `"red"`}},
+		{"bad pane title color", "[layout.panes.usage_summary]\ntitle = \"#12\"\n", []string{"layout.panes.usage_summary.title"}},
+		{"bad pane badge color", "[layout.panes.usage_models]\nbadge = \"999\"\n", []string{"layout.panes.usage_models.badge"}},
+		{"bad glyphs", "[typography]\nglyphs = \"emoji\"\n", []string{"typography.glyphs", `"emoji"`}},
+		{"bad borders", "[typography]\nborders = \"double\"\n", []string{"typography.borders", `"double"`}},
+		{"bad density", "[typography]\ndensity = \"spacious\"\n", []string{"typography.density", `"spacious"`}},
+		{"bad tab_style", "[typography]\ntab_style = \"tabs\"\n", []string{"typography.tab_style", `"tabs"`}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -278,6 +344,12 @@ func TestExampleWithEverythingUncommentedLoads(t *testing.T) {
 	if got.Prices["example-model"].CacheWrite1h != 6.0 {
 		t.Errorf("Prices[example-model] = %+v", got.Prices["example-model"])
 	}
+	if !reflect.DeepEqual(got.Layout.PaneColors, []string{"#ff8800", "#00aaff"}) {
+		t.Errorf("Layout.PaneColors = %v", got.Layout.PaneColors)
+	}
+	if got.Layout.Panes["live_1"] != (PaneColors{Border: "#ff8800", Title: "#ffffff", Badge: "240"}) {
+		t.Errorf("Layout.Panes[live_1] = %+v", got.Layout.Panes["live_1"])
+	}
 }
 
 func write(t *testing.T, path, content string) {
@@ -305,4 +377,241 @@ func TestPriceTierKeys(t *testing.T) {
 			t.Errorf("%q: err = %v, want the key named and the valid tiers listed", bad, err)
 		}
 	}
+}
+
+func TestAllValidEnumsAndPaneSlots(t *testing.T) {
+	for _, m := range []string{ModeAuto, ModeTab, ModeSuspend, ModeTmuxWindow, ModeTmuxSplit} {
+		cfg := Default()
+		cfg.Resume.Mode = m
+		if err := validate(cfg); err != nil {
+			t.Errorf("mode %q: %v", m, err)
+		}
+	}
+	for _, l := range []string{LiveAuto, LiveGrid, LiveColumns, LiveRows, LiveMainSide} {
+		cfg := Default()
+		cfg.Layout.LiveLayout = l
+		if err := validate(cfg); err != nil {
+			t.Errorf("live_layout %q: %v", l, err)
+		}
+	}
+	for _, pm := range []string{PaneColorPalette, PaneColorBySource, PaneColorByProject, PaneColorUniform} {
+		cfg := Default()
+		cfg.Layout.PaneColorMode = pm
+		if err := validate(cfg); err != nil {
+			t.Errorf("pane_color_mode %q: %v", pm, err)
+		}
+	}
+	for _, g := range []string{GlyphsUnicode, GlyphsNerd, GlyphsASCII} {
+		cfg := Default()
+		cfg.Typography.Glyphs = g
+		if err := validate(cfg); err != nil {
+			t.Errorf("glyphs %q: %v", g, err)
+		}
+	}
+	for _, b := range []string{BordersRounded, BordersSharp, BordersThick, BordersMinimal} {
+		cfg := Default()
+		cfg.Typography.Borders = b
+		if err := validate(cfg); err != nil {
+			t.Errorf("borders %q: %v", b, err)
+		}
+	}
+	for _, d := range []string{DensityCompact, DensityComfortable} {
+		cfg := Default()
+		cfg.Typography.Density = d
+		if err := validate(cfg); err != nil {
+			t.Errorf("density %q: %v", d, err)
+		}
+	}
+	for _, ts := range []string{TabUnderline, TabPill, TabBracket} {
+		cfg := Default()
+		cfg.Typography.TabStyle = ts
+		if err := validate(cfg); err != nil {
+			t.Errorf("tab_style %q: %v", ts, err)
+		}
+	}
+
+	slots := []string{"list", "preview", "usage_summary", "usage_models", "live_1", "live_8", "live_16"}
+	for _, slot := range slots {
+		cfg := Default()
+		cfg.Layout.Panes[slot] = PaneColors{Border: "#123456"}
+		if err := validate(cfg); err != nil {
+			t.Errorf("slot %q: %v", slot, err)
+		}
+	}
+}
+
+func TestParsePartialInheritsBoolDefaults(t *testing.T) {
+	// Legacy config omitting show_preview, [typography], and [status_line].
+	src := `
+[layout]
+preview_ratio = 0.65
+
+[resume]
+mode = "tab"
+`
+	got, err := parse([]byte(src), "legacy.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Layout.ShowPreview {
+		t.Error("ShowPreview = false, want default true")
+	}
+	if got.Layout.LiveLayout != LiveAuto || got.Layout.PaneColorMode != PaneColorPalette {
+		t.Errorf("Layout defaults lost: %+v", got.Layout)
+	}
+	if !got.Typography.Italic || !got.Typography.Markdown {
+		t.Errorf("Typography bool defaults lost: %+v", got.Typography)
+	}
+	if !got.StatusLine.Enabled || !got.StatusLine.ShowResources || !got.StatusLine.ShowBurnRate || got.StatusLine.ShowSelfMem {
+		t.Errorf("StatusLine defaults lost: %+v", got.StatusLine)
+	}
+	if got.Resume.Mode != ModeTab {
+		t.Errorf("Resume.Mode = %q, want tab", got.Resume.Mode)
+	}
+}
+
+func TestSaveAndLoadRoundTrip(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nested", "config.toml")
+		want := Default()
+		if err := Save(path, want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("round-trip Default =\n%+v\nwant\n%+v", got, want)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("file perm = %o, want 0600", perm)
+		}
+		entries, err := os.ReadDir(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "config.toml" {
+			t.Errorf("unexpected directory entries after atomic save: %v", entries)
+		}
+	})
+
+	t.Run("full custom config", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		want := Config{
+			Theme: "mine",
+			Layout: Layout{
+				PreviewRatio:   0.7,
+				ShowPreview:    false,
+				LivePanes:      8,
+				LiveLayout:     LiveMainSide,
+				GroupByProject: true,
+				PaneColorMode:  PaneColorByProject,
+				PaneColors:     []string{"#112233", "#abcdef", "202"},
+				Panes: map[string]PaneColors{
+					"list":          {Border: "#111", Title: "#222"},
+					"usage_summary": {Badge: "240"},
+					"live_16":       {Border: "#ff00ff", Title: "#00ff00", Badge: "15"},
+				},
+			},
+			Typography: Typography{
+				Glyphs:   GlyphsASCII,
+				Borders:  BordersMinimal,
+				Density:  DensityComfortable,
+				TabStyle: TabUnderline,
+				Italic:   false,
+				Markdown: false,
+			},
+			StatusLine: StatusLine{
+				Enabled:       false,
+				ShowResources: false,
+				ShowBurnRate:  false,
+				ShowSelfMem:   true,
+			},
+			Resume: Resume{
+				Mode:   ModeTab,
+				Claude: "/usr/local/bin/claude",
+				Agy:    "/usr/local/bin/agy",
+			},
+			Keys: map[string][]string{
+				"quit": {"q", "ctrl+c"},
+				"help": {"?"},
+			},
+			Themes: map[string]Theme{
+				"mine": {
+					Base:   "ember",
+					Colors: map[string]string{"accent": "#ff8800", "border": "240"},
+				},
+				"bare": {
+					Base:   "mine",
+					Colors: map[string]string{},
+				},
+			},
+			Prices: map[string]Price{
+				"claude-sonnet-4-6+fast": {
+					Input:        3.0,
+					Output:       15.0,
+					CacheRead:    0.3,
+					CacheWrite5m: 3.75,
+					CacheWrite1h: 6.0,
+				},
+			},
+		}
+
+		if err := Save(path, want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("round-trip custom =\n%+v\nwant\n%+v", got, want)
+		}
+	})
+
+	t.Run("empty path uses DefaultPath", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", dir)
+		want := Default()
+		want.Theme = "paper"
+		if err := Save("", want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("round-trip DefaultPath = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("invalid config is not written", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		orig := Default()
+		orig.Theme = "ember"
+		if err := Save(path, orig); err != nil {
+			t.Fatal(err)
+		}
+
+		bad := Default()
+		bad.Layout.LiveLayout = "invalid"
+		err := Save(path, bad)
+		if err == nil || !strings.Contains(err.Error(), "layout.live_layout") {
+			t.Fatalf("err = %v, want layout.live_layout error", err)
+		}
+
+		got, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, orig) {
+			t.Errorf("existing file modified on invalid Save: %+v, want %+v", got, orig)
+		}
+	})
 }

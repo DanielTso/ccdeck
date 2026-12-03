@@ -74,6 +74,7 @@ type tuning struct {
 	runningWindow time.Duration
 	noWatch       bool
 	procs         processFinder
+	resources     resourceSampler
 	now           func() time.Time
 }
 
@@ -85,6 +86,7 @@ func defaultTuning() tuning {
 		busyWindow:    defaultBusyWindow,
 		runningWindow: defaultRunningWindow,
 		procs:         systemProcessFinder{},
+		resources:     newResourceSampler(),
 		now:           time.Now,
 	}
 }
@@ -109,6 +111,7 @@ type Store struct {
 	w      *fsnotify.Watcher
 
 	procs         processFinder
+	resources     resourceSampler
 	now           func() time.Time
 	liveWindow    time.Duration
 	busyWindow    time.Duration
@@ -118,11 +121,12 @@ type Store struct {
 	// Owned by the run goroutine.
 	cache map[string]cachedEntry
 
-	mu      sync.Mutex
-	sums    map[string]published
-	sorted  []core.Session
-	prompts []core.PromptHit // newest first
-	stats   Stats
+	mu       sync.Mutex
+	sums     map[string]published
+	subPaths map[string]string
+	sorted   []core.Session
+	prompts  []core.PromptHit // newest first
+	stats    Stats
 
 	kick      chan struct{}
 	subs      subscribers
@@ -173,6 +177,9 @@ func newStore(opts Options, tn tuning) (*Store, error) {
 	if tn.procs == nil {
 		tn.procs = systemProcessFinder{}
 	}
+	if tn.resources == nil {
+		tn.resources = newResourceSampler()
+	}
 	if tn.now == nil {
 		tn.now = time.Now
 	}
@@ -199,6 +206,7 @@ func newStore(opts Options, tn tuning) (*Store, error) {
 		start:         time.Now(),
 		w:             w,
 		procs:         tn.procs,
+		resources:     tn.resources,
 		now:           tn.now,
 		liveWindow:    tn.liveWindow,
 		busyWindow:    tn.busyWindow,
@@ -206,6 +214,7 @@ func newStore(opts Options, tn tuning) (*Store, error) {
 		pollInterval:  tn.poll,
 		cache:         map[string]cachedEntry{},
 		sums:          map[string]published{},
+		subPaths:      map[string]string{},
 		kick:          make(chan struct{}, 1),
 		ready:         make(chan struct{}),
 		done:          make(chan struct{}),
@@ -299,24 +308,54 @@ func cloneSession(s core.Session) core.Session {
 	s.Subagents = slices.Clone(s.Subagents)
 	if s.Live != nil {
 		cp := *s.Live
+		if cp.Resources != nil {
+			res := *cp.Resources
+			cp.Resources = &res
+		}
 		s.Live = &cp
+	}
+	if s.Meter != nil {
+		cp := *s.Meter
+		s.Meter = &cp
 	}
 	return s
 }
 
+func validConversationID(id string) bool {
+	return id != "" && id != "." && !strings.ContainsAny(id, "/\\") && !strings.Contains(id, "..")
+}
+
 // Entries returns up to limit most recent conversation entries of a session's
-// main thread, oldest first. limit <= 0 returns all entries.
+// main thread (or a subagent conversation's transcript), oldest first.
+// limit <= 0 returns all entries.
 func (s *Store) Entries(id string, limit int) ([]core.Entry, error) {
-	s.mu.Lock()
-	p, ok := s.sums[id]
-	s.mu.Unlock()
-	if !ok {
+	if !validConversationID(id) {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownSession, id)
 	}
-	if p.sum.Path == "" {
-		return nil, nil
+	s.mu.Lock()
+	p, ok := s.sums[id]
+	subPath := s.subPaths[id]
+	s.mu.Unlock()
+	if ok {
+		if p.sum.Path == "" {
+			return nil, nil
+		}
+		return parseEntries(p.sum.Path, limit)
 	}
-	return parseEntries(p.sum.Path, limit)
+	if subPath != "" {
+		return parseEntries(subPath, limit)
+	}
+	convDir := filepath.Join(s.paths.BrainDir(), id)
+	dinfo, err := os.Lstat(convDir)
+	if err != nil || dinfo.Mode()&fs.ModeSymlink != 0 || !dinfo.IsDir() {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownSession, id)
+	}
+	tp := s.paths.TranscriptPath(id)
+	finfo, err := os.Lstat(tp)
+	if err != nil || !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownSession, id)
+	}
+	return parseEntries(tp, limit)
 }
 
 // SearchPrompts performs a case-insensitive substring search across all
@@ -524,14 +563,22 @@ func (s *Store) scan(initial bool) {
 
 	proc, hasProc := s.procs.Find()
 	now := s.now()
+	var (
+		procRes     *core.Resources
+		sampledProc bool
+	)
 
 	newSums := make(map[string]published, len(ids))
+	newSubPaths := make(map[string]string)
 	var allPrompts []core.PromptHit
 	for _, id := range ids {
+		pt := parsedMap[id]
 		if isSubagent[id] {
+			if pt.session.Path != "" {
+				newSubPaths[id] = pt.session.Path
+			}
 			continue
 		}
-		pt := parsedMap[id]
 		sess := cloneSession(pt.session)
 		if sess.Usage == nil {
 			sess.Usage = map[string]core.Usage{}
@@ -571,6 +618,15 @@ func (s *Store) scan(initial bool) {
 			if isRunning || age <= s.busyWindow {
 				status = core.StatusBusy
 			}
+			if !sampledProc && s.resources != nil {
+				procRes = s.resources.Sample(proc.PID)
+				sampledProc = true
+			}
+			var resCopy *core.Resources
+			if procRes != nil {
+				r := *procRes
+				resCopy = &r
+			}
 			sess.Live = &core.Live{
 				PID:         proc.PID,
 				Name:        proc.Name,
@@ -578,6 +634,7 @@ func (s *Store) scan(initial bool) {
 				Status:      status,
 				StartedAt:   sess.StartedAt,
 				StatusSince: sess.LastActivity,
+				Resources:   resCopy,
 			}
 		} else {
 			sess.Live = nil
@@ -597,6 +654,7 @@ func (s *Store) scan(initial bool) {
 	s.mu.Lock()
 	oldSums := s.sums
 	s.sums = newSums
+	s.subPaths = newSubPaths
 	s.sorted = nil
 	s.prompts = allPrompts
 	s.stats.Sessions = len(newSums)

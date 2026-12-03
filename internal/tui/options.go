@@ -3,6 +3,10 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DanielTso/ccdeck/internal/core"
@@ -22,6 +26,10 @@ type Options struct {
 	Themes map[string]ThemeSpec
 	// Layout holds layout preferences.
 	Layout Layout
+	// Typography controls icons, borders, density, tabs, and text rendering.
+	Typography Typography
+	// StatusLine controls what appears in the status line.
+	StatusLine StatusLine
 	// Keys overrides key bindings: action name to the keys that trigger it,
 	// spelled as Bubble Tea spells them ("q", "ctrl+c", "enter", "space",
 	// "shift+tab"). Actions not listed keep their defaults. See Actions.
@@ -33,6 +41,24 @@ type Options struct {
 	// it the selection stays on its session. Nil means the store is
 	// complete from the start.
 	Ready <-chan struct{}
+	// SaveSettings persists appearance changes made inside the TUI.
+	SaveSettings func(SavedSettings) error
+}
+
+// SavedSettings is the slice of appearance options persisted back to config.
+type SavedSettings struct {
+	Theme      string
+	Layout     Layout
+	Typography Typography
+	StatusLine StatusLine
+}
+
+// PaneColorSpec holds optional per-pane colour overrides as "#rgb",
+// "#rrggbb" or ANSI "0".."255".
+type PaneColorSpec struct {
+	Border string
+	Title  string
+	Badge  string
 }
 
 // Layout holds layout preferences. Zero values mean defaults.
@@ -40,11 +66,49 @@ type Layout struct {
 	// PreviewRatio is the share of the width given to the Sessions preview
 	// pane, between 0.2 and 0.8. Zero means 0.55.
 	PreviewRatio float64
+	// HidePreview hides the Sessions preview pane when true; zero value
+	// (false) shows the preview.
+	HidePreview bool
 	// LivePanes is the number of panes in the Live grid, 1 to 16. Zero
 	// means 4.
 	LivePanes int
+	// LiveLayout is the Live grid arrangement: ""/"auto", "grid",
+	// "columns", "rows", or "main-side".
+	LiveLayout string
 	// GroupByProject starts the Sessions list grouped by project.
 	GroupByProject bool
+	// PaneColorMode controls how live panes pick colours: ""/"palette",
+	// "by-source", "by-project", or "uniform".
+	PaneColorMode string
+	// PaneColors overrides the palette used when PaneColorMode is "palette".
+	PaneColors []string
+	// Panes holds per-slot colour overrides keyed by slot name.
+	Panes map[string]PaneColorSpec
+}
+
+// Typography controls icons, borders, density, tabs, and text rendering.
+// Zero values mean defaults.
+type Typography struct {
+	// Glyphs selects the icon set: ""/"unicode", "nerd", or "ascii".
+	Glyphs string
+	// Borders selects the border preset: ""/"rounded", "sharp", "thick", or "minimal".
+	Borders string
+	// Density selects spacing density: ""/"compact" or "comfortable".
+	Density string
+	// TabStyle selects the tab header style: ""/"pill", "underline", or "bracket".
+	TabStyle string
+	// NoItalic disables italic styling when true.
+	NoItalic bool
+	// NoMarkdown disables Markdown rendering in EntryText when true.
+	NoMarkdown bool
+}
+
+// StatusLine controls what appears in the status line.
+type StatusLine struct {
+	Enabled       bool
+	ShowResources bool
+	ShowBurnRate  bool
+	ShowSelfMem   bool
 }
 
 // ThemeSpec is a custom theme: a built-in or another custom theme with some
@@ -60,8 +124,15 @@ type ThemeSpec struct {
 }
 
 const (
-	defaultPreviewRatio = 0.55
-	defaultLivePanes    = 4
+	defaultPreviewRatio  = 0.55
+	defaultLivePanes     = 4
+	defaultLiveLayout    = "auto"
+	defaultPaneColorMode = "palette"
+
+	defaultGlyphs   = "unicode"
+	defaultBorders  = "rounded"
+	defaultDensity  = "compact"
+	defaultTabStyle = "pill"
 )
 
 // OptionError is a rejected option value. Key names the option the way the
@@ -88,11 +159,98 @@ func (o Options) validate() error {
 	if o.Launcher == nil {
 		return errors.New("tui: no launcher")
 	}
-	if r := o.Layout.PreviewRatio; r != 0 && (r < 0.2 || r > 0.8) {
+	if err := o.Layout.validate(); err != nil {
+		return err
+	}
+	return o.Typography.validate()
+}
+
+func (l Layout) validate() error {
+	if r := l.PreviewRatio; r != 0 && (r < 0.2 || r > 0.8) {
 		return optionErr("layout.preview_ratio", "preview ratio %g is outside 0.2 to 0.8", r)
 	}
-	if n := o.Layout.LivePanes; n < 0 || n > 16 {
+	if n := l.LivePanes; n < 0 || n > 16 {
 		return optionErr("layout.live_panes", "live panes %d is outside 1 to 16", n)
+	}
+	switch l.LiveLayout {
+	case "", "auto", "grid", "columns", "rows", "main-side":
+	default:
+		return optionErr("layout.live_layout", "unknown live layout %q (want auto, grid, columns, rows, main-side)", l.LiveLayout)
+	}
+	switch l.PaneColorMode {
+	case "", "palette", "by-source", "by-project", "uniform":
+	default:
+		return optionErr("layout.pane_color_mode", "unknown pane color mode %q (want palette, by-source, by-project, uniform)", l.PaneColorMode)
+	}
+	for i, c := range l.PaneColors {
+		if _, err := parseColor(c); err != nil {
+			return optionErr(fmt.Sprintf("layout.pane_colors[%d]", i), "%v", err)
+		}
+	}
+	for _, slot := range slices.Sorted(maps.Keys(l.Panes)) {
+		if !validPaneSlot(slot) {
+			return optionErr("layout.panes."+slot, "unknown pane slot %q (want list, preview, usage_summary, usage_models, live_1..live_16)", slot)
+		}
+		spec := l.Panes[slot]
+		for _, f := range []struct {
+			name, val string
+		}{
+			{"border", spec.Border},
+			{"title", spec.Title},
+			{"badge", spec.Badge},
+		} {
+			if f.val == "" {
+				continue
+			}
+			if _, err := parseColor(f.val); err != nil {
+				return optionErr("layout.panes."+slot+"."+f.name, "%v", err)
+			}
+		}
+	}
+	return nil
+}
+
+func validPaneSlot(name string) bool {
+	switch name {
+	case "list", "preview", "usage_summary", "usage_models":
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, "live_")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	if len(rest) > 1 && rest[0] == '0' {
+		return false
+	}
+	n, err := strconv.Atoi(rest)
+	return err == nil && n >= 1 && n <= maxPanes
+}
+
+func (t Typography) validate() error {
+	switch t.Glyphs {
+	case "", "unicode", "nerd", "ascii":
+	default:
+		return optionErr("typography.glyphs", "unknown glyphs %q (want unicode, nerd, ascii)", t.Glyphs)
+	}
+	switch t.Borders {
+	case "", "rounded", "sharp", "thick", "minimal":
+	default:
+		return optionErr("typography.borders", "unknown borders %q (want rounded, sharp, thick, minimal)", t.Borders)
+	}
+	switch t.Density {
+	case "", "compact", "comfortable":
+	default:
+		return optionErr("typography.density", "unknown density %q (want compact, comfortable)", t.Density)
+	}
+	switch t.TabStyle {
+	case "", "underline", "pill", "bracket":
+	default:
+		return optionErr("typography.tab_style", "unknown tab style %q (want underline, pill, bracket)", t.TabStyle)
 	}
 	return nil
 }
@@ -104,5 +262,27 @@ func (l Layout) withDefaults() Layout {
 	if l.LivePanes == 0 {
 		l.LivePanes = defaultLivePanes
 	}
+	if l.LiveLayout == "" {
+		l.LiveLayout = defaultLiveLayout
+	}
+	if l.PaneColorMode == "" {
+		l.PaneColorMode = defaultPaneColorMode
+	}
 	return l
+}
+
+func (t Typography) withDefaults() Typography {
+	if t.Glyphs == "" {
+		t.Glyphs = defaultGlyphs
+	}
+	if t.Borders == "" {
+		t.Borders = defaultBorders
+	}
+	if t.Density == "" {
+		t.Density = defaultDensity
+	}
+	if t.TabStyle == "" {
+		t.TabStyle = defaultTabStyle
+	}
+	return t
 }

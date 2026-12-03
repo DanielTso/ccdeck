@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/DanielTso/ccdeck/internal/core"
 )
@@ -17,11 +18,13 @@ func (v *sessionsView) View() string {
 		return list
 	}
 	preview := v.renderPreview(lay.prevW, lay.prevH)
+	sel, _ := v.Selected()
+	prevChrome := v.env.st.paneChrome("preview", 1, sel, false)
 	if lay.stacked {
-		rule := v.env.st.faint.Render(strings.Repeat("─", v.w))
+		rule := prevChrome.borderStyle.Render(strings.Repeat("─", v.w))
 		return list + "\n" + rule + "\n" + preview
 	}
-	sep := v.env.st.faint.Render("│")
+	sep := prevChrome.borderStyle.Render("│")
 	ll := strings.Split(list, "\n")
 	pl := strings.Split(preview, "\n")
 	var b strings.Builder
@@ -81,21 +84,26 @@ func (v *sessionsView) listHeader(w int) string {
 	case v.filter.Value() != "":
 		left = st.accent.Render("/ ") + st.text.Render(truncate(v.filter.Value(), w/2))
 	default:
-		left = st.bold.Render("Sessions")
+		listChrome := st.paneChrome("list", 0, core.Session{}, false)
+		left = listChrome.titleStyle.Bold(true).Render("Sessions")
 	}
 	if !v.searching {
 		state := scopeNames[v.scope] + " · " + sortNames[v.sort]
-		if v.group {
+		if v.env.layout.GroupByProject {
 			state += " · by project"
 		}
 		right = st.muted.Render(state + "  " + itoa(v.sessionCount()))
 	}
-	left = " " + left
-	gap := w - width(left) - width(right) - 1
+	pad := " "
+	if st.typo.Density == "comfortable" && w >= 40 {
+		pad = "  "
+	}
+	left = pad + left
+	gap := w - width(left) - width(right) - len(pad)
 	if gap < 1 {
 		return truncate(left, w)
 	}
-	return left + strings.Repeat(" ", gap) + right + " "
+	return left + strings.Repeat(" ", gap) + right + pad
 }
 
 func (v *sessionsView) sessionCount() int {
@@ -137,7 +145,7 @@ func (v *sessionsView) columns(w int) columns {
 		c.model = 10
 		fixed += c.model + c.gap
 	}
-	if !v.group && w >= 52 {
+	if !v.env.layout.GroupByProject && w >= 52 {
 		c.project = min(max(w/5, 10), 20)
 		fixed += c.project + c.gap
 	}
@@ -270,7 +278,8 @@ func (v *sessionsView) statusLines(s core.Session, w int) []string {
 // previewCompact fits the essentials in a few lines for short panes.
 func (v *sessionsView) previewCompact(s core.Session, w int) []string {
 	st := v.env.st
-	lines := []string{st.bold.Render(truncate(oneLine(s.Title), w))}
+	prevChrome := st.paneChrome("preview", 1, s, false)
+	lines := []string{prevChrome.titleStyle.Bold(true).Render(truncate(oneLine(s.Title), w))}
 	lines = append(lines, v.statusLines(s, w)...)
 	sep := st.faint.Render(" · ")
 	meta := st.text.Render(projectName(s.ProjectDir))
@@ -278,12 +287,33 @@ func (v *sessionsView) previewCompact(s core.Session, w int) []string {
 		meta += sep + st.muted.Render(shortModel(s.Model))
 	}
 	meta += sep + st.gaugeInline(s) + sep + st.muted.Render(fmtCost(s.CostKind, s.CostUSD))
-	return append(lines, truncate(meta, w))
+	lines = append(lines, truncate(meta, w))
+	if res := v.resourceSummary(s); res != "" {
+		lines = append(lines, truncate(st.muted.Render(res), w))
+	}
+	return lines
+}
+
+func (v *sessionsView) resourceSummary(s core.Session) string {
+	if s.Live == nil || s.Live.Resources == nil {
+		return ""
+	}
+	r := s.Live.Resources
+	parts := []string{
+		"CPU " + strings.TrimSpace(formatCPU(r.CPUPercent)),
+		"RAM " + strings.TrimSpace(formatBytesMB(r.RSSBytes)),
+		itoa(r.ProcCount) + plural(r.ProcCount, " proc", " procs"),
+	}
+	if burn := s.BurnRate(v.env.now(), 5*time.Minute); burn > 0 {
+		parts = append(parts, strings.TrimSpace(formatBurnRate(burn)))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (v *sessionsView) previewFull(s core.Session, w int) []string {
 	st := v.env.st
 	now := v.env.now()
+	prevChrome := st.paneChrome("preview", 1, s, false)
 	var lines []string
 
 	titleLines := wrap(oneLine(s.Title), w)
@@ -292,7 +322,7 @@ func (v *sessionsView) previewFull(s core.Session, w int) []string {
 		titleLines[1] = truncate(titleLines[1]+" …", w)
 	}
 	for _, l := range titleLines {
-		lines = append(lines, st.bold.Render(l))
+		lines = append(lines, prevChrome.titleStyle.Bold(true).Render(l))
 	}
 	lines = append(lines, v.statusLines(s, w)...)
 	lines = append(lines, "")
@@ -331,6 +361,9 @@ func (v *sessionsView) previewFull(s core.Session, w int) []string {
 		field("cost", st.text.Render(fmtCost(s.CostKind, s.CostUSD))+st.muted.Render("  Claude Code's estimate"))
 	default:
 		field("cost", st.muted.Render("— no price known"))
+	}
+	if res := v.resourceSummary(s); res != "" {
+		field("resources", st.text.Render(res))
 	}
 	if s.Turns+s.Messages > 0 {
 		field("turns", st.text.Render(itoa(s.Turns))+st.muted.Render(plural(s.Turns, " prompt", " prompts")+" · ")+

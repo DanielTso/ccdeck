@@ -148,8 +148,19 @@ type (
 	themeMsg struct{}
 	// readyMsg says the store's start-up scan is complete.
 	readyMsg struct{}
-	// openMsg asks a view to show one session (sent to the transcript).
-	openMsg struct{ id string }
+	// layoutChangedMsg notifies the root that shared layout preferences changed.
+	layoutChangedMsg struct{}
+	// openTabMsg opens a session or subagent transcript in a non-destructive tab.
+	openTabMsg struct {
+		id    string
+		title string
+	}
+	// openDocMsg opens a Markdown file in a non-destructive document tab.
+	openDocMsg struct {
+		path    string
+		title   string
+		content string
+	}
 	// navigateMsg asks the root to switch views, or to go back to the
 	// previous one.
 	navigateMsg struct {

@@ -24,9 +24,43 @@ import (
 // Resume modes: how a session is opened.
 const (
 	ModeAuto       = "auto"        // tmux-window inside tmux, suspend otherwise
+	ModeTab        = "tab"         // open inside a tab/pane managed by the terminal/UI
 	ModeSuspend    = "suspend"     // hand the terminal to claude until it exits
 	ModeTmuxWindow = "tmux-window" // open a new tmux window
 	ModeTmuxSplit  = "tmux-split"  // split the current tmux window
+)
+
+// Typography options.
+const (
+	GlyphsUnicode = "unicode"
+	GlyphsNerd    = "nerd"
+	GlyphsASCII   = "ascii"
+
+	BordersRounded = "rounded"
+	BordersSharp   = "sharp"
+	BordersThick   = "thick"
+	BordersMinimal = "minimal"
+
+	DensityCompact     = "compact"
+	DensityComfortable = "comfortable"
+
+	TabUnderline = "underline"
+	TabPill      = "pill"
+	TabBracket   = "bracket"
+)
+
+// Live grid layout and pane color modes.
+const (
+	LiveAuto     = "auto"
+	LiveGrid     = "grid"
+	LiveColumns  = "columns"
+	LiveRows     = "rows"
+	LiveMainSide = "main-side"
+
+	PaneColorPalette   = "palette"
+	PaneColorBySource  = "by-source"
+	PaneColorByProject = "by-project"
+	PaneColorUniform   = "uniform"
 )
 
 // Bounds enforced on [layout]. They are the ranges the UI accepts.
@@ -41,9 +75,11 @@ const (
 type Config struct {
 	// Theme names a built-in theme or a key of Themes. Empty means choose
 	// light or dark from the terminal background.
-	Theme  string
-	Layout Layout
-	Resume Resume
+	Theme      string
+	Layout     Layout
+	Typography Typography
+	StatusLine StatusLine
+	Resume     Resume
 	// Keys maps an action to the keys that trigger it. Actions that are not
 	// listed keep their default keys.
 	Keys map[string][]string
@@ -53,11 +89,41 @@ type Config struct {
 	Prices map[string]Price
 }
 
+// PaneColors holds optional per-pane colour overrides.
+type PaneColors struct {
+	Border string `toml:"border,omitempty"`
+	Title  string `toml:"title,omitempty"`
+	Badge  string `toml:"badge,omitempty"`
+}
+
 // Layout is the shape of the screen.
 type Layout struct {
-	PreviewRatio   float64 `toml:"preview_ratio"` // share of the width given to the preview pane
-	LivePanes      int     `toml:"live_panes"`    // panes in the live grid
-	GroupByProject bool    `toml:"group_by_project"`
+	PreviewRatio   float64               `toml:"preview_ratio"` // share of the width given to the preview pane
+	ShowPreview    bool                  `toml:"show_preview"`  // default true
+	LivePanes      int                   `toml:"live_panes"`    // panes in the live grid
+	LiveLayout     string                `toml:"live_layout"`   // default "auto"
+	GroupByProject bool                  `toml:"group_by_project"`
+	PaneColorMode  string                `toml:"pane_color_mode"` // default "palette"
+	PaneColors     []string              `toml:"pane_colors"`     // optional custom palette colors
+	Panes          map[string]PaneColors `toml:"panes"`           // optional per-slot overrides: list, preview, usage_summary, usage_models, live_1..live_16
+}
+
+// Typography controls icons, borders, density, tabs, and text rendering.
+type Typography struct {
+	Glyphs   string `toml:"glyphs"`    // unicode, nerd, ascii
+	Borders  string `toml:"borders"`   // rounded, sharp, thick, minimal
+	Density  string `toml:"density"`   // compact, comfortable
+	TabStyle string `toml:"tab_style"` // underline, pill, bracket
+	Italic   bool   `toml:"italic"`    // default true
+	Markdown bool   `toml:"markdown"`  // render markdown in transcripts; default true
+}
+
+// StatusLine controls what appears in the status line.
+type StatusLine struct {
+	Enabled       bool `toml:"enabled"`        // default true
+	ShowResources bool `toml:"show_resources"` // default true
+	ShowBurnRate  bool `toml:"show_burn_rate"` // default true
+	ShowSelfMem   bool `toml:"show_self_mem"`  // default false
 }
 
 // Resume says how sessions are opened.
@@ -87,7 +153,28 @@ type Price struct {
 // maps are non-nil and safe to modify.
 func Default() Config {
 	return Config{
-		Layout: Layout{PreviewRatio: 0.55, LivePanes: 4},
+		Layout: Layout{
+			PreviewRatio:  0.55,
+			ShowPreview:   true,
+			LivePanes:     4,
+			LiveLayout:    LiveAuto,
+			PaneColorMode: PaneColorPalette,
+			Panes:         map[string]PaneColors{},
+		},
+		Typography: Typography{
+			Glyphs:   GlyphsUnicode,
+			Borders:  BordersRounded,
+			Density:  DensityCompact,
+			TabStyle: TabPill,
+			Italic:   true,
+			Markdown: true,
+		},
+		StatusLine: StatusLine{
+			Enabled:       true,
+			ShowResources: true,
+			ShowBurnRate:  true,
+			ShowSelfMem:   false,
+		},
 		Resume: Resume{Mode: ModeAuto, Claude: "claude", Agy: "agy"},
 		Keys:   map[string][]string{},
 		Themes: map[string]Theme{},
@@ -133,12 +220,14 @@ func Load(path string) (Config, error) {
 // rawFile mirrors the file layout. Themes are decoded loosely so that colours
 // may be written as strings or as integers.
 type rawFile struct {
-	Theme  string                    `toml:"theme"`
-	Layout Layout                    `toml:"layout"`
-	Resume Resume                    `toml:"resume"`
-	Keys   map[string][]string       `toml:"keys"`
-	Themes map[string]map[string]any `toml:"themes"`
-	Prices map[string]Price          `toml:"prices"`
+	Theme      string                    `toml:"theme"`
+	Layout     Layout                    `toml:"layout"`
+	Typography Typography                `toml:"typography"`
+	StatusLine StatusLine                `toml:"status_line"`
+	Resume     Resume                    `toml:"resume"`
+	Keys       map[string][]string       `toml:"keys"`
+	Themes     map[string]map[string]any `toml:"themes"`
+	Prices     map[string]Price          `toml:"prices"`
 }
 
 // parse decodes data over the defaults and validates the result. name is used
@@ -146,9 +235,11 @@ type rawFile struct {
 func parse(data []byte, name string) (Config, error) {
 	def := Default()
 	raw := rawFile{
-		Theme:  def.Theme,
-		Layout: def.Layout,
-		Resume: def.Resume,
+		Theme:      def.Theme,
+		Layout:     def.Layout,
+		Typography: def.Typography,
+		StatusLine: def.StatusLine,
+		Resume:     def.Resume,
 	}
 	md, err := toml.Decode(string(data), &raw)
 	if err != nil {
@@ -163,7 +254,10 @@ func parse(data []byte, name string) (Config, error) {
 	}
 
 	cfg := def
-	cfg.Theme, cfg.Layout, cfg.Resume = raw.Theme, raw.Layout, raw.Resume
+	cfg.Theme, cfg.Layout, cfg.Typography, cfg.StatusLine, cfg.Resume = raw.Theme, raw.Layout, raw.Typography, raw.StatusLine, raw.Resume
+	if cfg.Layout.Panes == nil {
+		cfg.Layout.Panes = map[string]PaneColors{}
+	}
 	if raw.Keys != nil {
 		cfg.Keys = raw.Keys
 	}
@@ -212,10 +306,10 @@ func themes(raw map[string]map[string]any) (map[string]Theme, error) {
 
 func validate(c Config) error {
 	switch c.Resume.Mode {
-	case ModeAuto, ModeSuspend, ModeTmuxWindow, ModeTmuxSplit:
+	case ModeAuto, ModeTab, ModeSuspend, ModeTmuxWindow, ModeTmuxSplit:
 	default:
-		return fmt.Errorf("key resume.mode: %q is not one of %s, %s, %s, %s",
-			c.Resume.Mode, ModeAuto, ModeSuspend, ModeTmuxWindow, ModeTmuxSplit)
+		return fmt.Errorf("key resume.mode: %q is not one of %s, %s, %s, %s, %s",
+			c.Resume.Mode, ModeAuto, ModeTab, ModeSuspend, ModeTmuxWindow, ModeTmuxSplit)
 	}
 	if strings.TrimSpace(c.Resume.Claude) == "" {
 		return errors.New("key resume.claude: must not be empty")
@@ -223,11 +317,11 @@ func validate(c Config) error {
 	if strings.TrimSpace(c.Resume.Agy) == "" {
 		return errors.New("key resume.agy: must not be empty")
 	}
-	if r := c.Layout.PreviewRatio; !(r >= MinPreviewRatio && r <= MaxPreviewRatio) {
-		return fmt.Errorf("key layout.preview_ratio: %v is outside %v to %v", r, MinPreviewRatio, MaxPreviewRatio)
+	if err := validateLayout(c.Layout); err != nil {
+		return err
 	}
-	if n := c.Layout.LivePanes; n < MinLivePanes || n > MaxLivePanes {
-		return fmt.Errorf("key layout.live_panes: %d is outside %d to %d", n, MinLivePanes, MaxLivePanes)
+	if err := validateTypography(c.Typography); err != nil {
+		return err
 	}
 	if err := validateKeys(c.Keys); err != nil {
 		return err
@@ -236,6 +330,101 @@ func validate(c Config) error {
 		return err
 	}
 	return validatePrices(c.Prices)
+}
+
+func validateLayout(l Layout) error {
+	if r := l.PreviewRatio; !(r >= MinPreviewRatio && r <= MaxPreviewRatio) {
+		return fmt.Errorf("key layout.preview_ratio: %v is outside %v to %v", r, MinPreviewRatio, MaxPreviewRatio)
+	}
+	if n := l.LivePanes; n < MinLivePanes || n > MaxLivePanes {
+		return fmt.Errorf("key layout.live_panes: %d is outside %d to %d", n, MinLivePanes, MaxLivePanes)
+	}
+	switch l.LiveLayout {
+	case LiveAuto, LiveGrid, LiveColumns, LiveRows, LiveMainSide:
+	default:
+		return fmt.Errorf("key layout.live_layout: %q is not one of %s, %s, %s, %s, %s",
+			l.LiveLayout, LiveAuto, LiveGrid, LiveColumns, LiveRows, LiveMainSide)
+	}
+	switch l.PaneColorMode {
+	case PaneColorPalette, PaneColorBySource, PaneColorByProject, PaneColorUniform:
+	default:
+		return fmt.Errorf("key layout.pane_color_mode: %q is not one of %s, %s, %s, %s",
+			l.PaneColorMode, PaneColorPalette, PaneColorBySource, PaneColorByProject, PaneColorUniform)
+	}
+	for i, col := range l.PaneColors {
+		if !validColor(col) {
+			return fmt.Errorf("key layout.pane_colors[%d]: %q is not a colour; use #rgb, #rrggbb or an ANSI number 0 to 255", i, col)
+		}
+	}
+	for _, slot := range sortedKeys(l.Panes) {
+		if !validPaneSlot(slot) {
+			return fmt.Errorf("key %s: unknown pane slot %q", joinKey("layout", "panes", slot), slot)
+		}
+		pc := l.Panes[slot]
+		for _, field := range []struct {
+			name string
+			val  string
+		}{
+			{"border", pc.Border},
+			{"title", pc.Title},
+			{"badge", pc.Badge},
+		} {
+			if field.val != "" && !validColor(field.val) {
+				return fmt.Errorf("key %s: %q is not a colour; use #rgb, #rrggbb or an ANSI number 0 to 255",
+					joinKey("layout", "panes", slot, field.name), field.val)
+			}
+		}
+	}
+	return nil
+}
+
+func validPaneSlot(name string) bool {
+	switch name {
+	case "list", "preview", "usage_summary", "usage_models":
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, "live_")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	if len(rest) > 1 && rest[0] == '0' {
+		return false
+	}
+	n, err := strconv.Atoi(rest)
+	return err == nil && n >= MinLivePanes && n <= MaxLivePanes
+}
+
+func validateTypography(t Typography) error {
+	switch t.Glyphs {
+	case GlyphsUnicode, GlyphsNerd, GlyphsASCII:
+	default:
+		return fmt.Errorf("key typography.glyphs: %q is not one of %s, %s, %s",
+			t.Glyphs, GlyphsUnicode, GlyphsNerd, GlyphsASCII)
+	}
+	switch t.Borders {
+	case BordersRounded, BordersSharp, BordersThick, BordersMinimal:
+	default:
+		return fmt.Errorf("key typography.borders: %q is not one of %s, %s, %s, %s",
+			t.Borders, BordersRounded, BordersSharp, BordersThick, BordersMinimal)
+	}
+	switch t.Density {
+	case DensityCompact, DensityComfortable:
+	default:
+		return fmt.Errorf("key typography.density: %q is not one of %s, %s",
+			t.Density, DensityCompact, DensityComfortable)
+	}
+	switch t.TabStyle {
+	case TabUnderline, TabPill, TabBracket:
+	default:
+		return fmt.Errorf("key typography.tab_style: %q is not one of %s, %s, %s",
+			t.TabStyle, TabUnderline, TabPill, TabBracket)
+	}
+	return nil
 }
 
 func validateKeys(keys map[string][]string) error {

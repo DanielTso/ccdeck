@@ -185,7 +185,7 @@ func TestThemeTokensAndBuiltins(t *testing.T) {
 	if !light || !contrast {
 		t.Error("want a light and a high-contrast theme")
 	}
-	if len(ThemeTokens()) != 16 || len(Actions()) != 34 {
+	if len(ThemeTokens()) != 16 || len(Actions()) != 49 {
 		t.Errorf("tokens %d, actions %d", len(ThemeTokens()), len(Actions()))
 	}
 }

@@ -32,12 +32,21 @@ type Model struct {
 	active viewID
 	prev   viewID // where back goes from the transcript
 
-	themes    []theme
-	themeIdx  int
-	autoTheme bool // follow the terminal background until the user picks
+	defaultTranscript *transcriptView
+	openTabs          []*openTab
+	activeTab         int
+	headerHits        []headerHit
+
+	themes       []theme
+	themeIdx     int
+	autoTheme    bool // follow the terminal background until the user picks
+	typo         Typography
+	statusLine   StatusLine
+	saveSettings func(SavedSettings) error
 
 	width, height int
 	help          bool
+	settings      settingsOverlay
 
 	// noColor is set for a terminal without colour (NO_COLOR, or no
 	// colour profile): the terminal's own default colours are left alone.
@@ -80,7 +89,16 @@ func New(opts Options) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Model{themes: themes, autoTheme: opts.Theme == ""}
+	typo := opts.Typography.withDefaults()
+	lay := opts.Layout.withDefaults()
+	m := &Model{
+		themes:       themes,
+		autoTheme:    opts.Theme == "",
+		typo:         typo,
+		statusLine:   opts.StatusLine,
+		saveSettings: opts.SaveSettings,
+		activeTab:    -1,
+	}
 	// Until the program reports the colour profile, NO_COLOR decides, so
 	// the first frame does not repaint the terminal either.
 	m.noColor, _ = strconv.ParseBool(os.Getenv("NO_COLOR"))
@@ -100,9 +118,9 @@ func New(opts Options) (*Model, error) {
 		store:        opts.Store,
 		launcher:     opts.Launcher,
 		keys:         keys,
-		st:           newStyles(themes[m.themeIdx]),
+		st:           newStylesWith(themes[m.themeIdx], typo, lay),
 		now:          now,
-		layout:       opts.Layout.withDefaults(),
+		layout:       lay,
 		home:         home,
 		previewDelay: previewDelay,
 		ready:        opts.Ready == nil,
@@ -110,11 +128,12 @@ func New(opts Options) (*Model, error) {
 	m.env.setSessions(opts.Store.Sessions())
 	m.env.limits, m.env.limitsAt = opts.Store.Limits()
 	m.ready = opts.Ready
+	m.defaultTranscript = newTranscriptView(m.env)
 	m.views = [4]view{
 		newSessionsView(m.env),
 		newLiveView(m.env),
 		newUsageView(m.env),
-		newTranscriptView(m.env),
+		m.defaultTranscript,
 	}
 	m.events, m.cancel = opts.Store.Subscribe()
 	return m, nil
@@ -135,6 +154,33 @@ func (m *Model) themeIndex(name string) int {
 		}
 	}
 	return -1
+}
+
+func (m *Model) activeView() view {
+	if m.active == viewTranscript && m.activeTab >= 0 && m.activeTab < len(m.openTabs) {
+		return m.openTabs[m.activeTab].view()
+	}
+	return m.views[m.active]
+}
+
+func (m *Model) bodyHeight() int {
+	if m.statusLine.Enabled {
+		return max(0, m.height-3)
+	}
+	return max(0, m.height-2)
+}
+
+func (m *Model) resizeViews() tea.Cmd {
+	h := m.bodyHeight()
+	cmds := make([]tea.Cmd, 0, 4+len(m.openTabs))
+	for i := range 3 {
+		cmds = append(cmds, m.views[i].SetSize(m.width, h))
+	}
+	cmds = append(cmds, m.defaultTranscript.SetSize(m.width, h))
+	for _, tab := range m.openTabs {
+		cmds = append(cmds, tab.view().SetSize(m.width, h))
+	}
+	return tea.Batch(cmds...)
 }
 
 // Init starts the store subscription and the clock, and asks for the
@@ -179,11 +225,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		cmds := make([]tea.Cmd, 0, len(m.views))
-		for _, v := range m.views {
-			cmds = append(cmds, v.SetSize(m.width, max(0, m.height-2)))
-		}
-		return m, tea.Batch(cmds...)
+		m.headerHits = nil
+		return m, m.resizeViews()
+	case layoutChangedMsg:
+		return m, m.resizeViews()
 	case tea.ColorProfileMsg:
 		m.noColor = msg.Profile <= colorprofile.ASCII
 		return m, nil
@@ -199,22 +244,33 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		return m, m.handleKey(msg)
 	case tea.PasteMsg:
-		if m.help {
+		if m.help || m.settings.open {
 			return m, nil
 		}
-		return m, m.views[m.active].Update(msg)
+		return m, m.activeView().Update(msg)
 	case tea.MouseClickMsg:
-		if m.help || msg.Y < 1 || msg.Y >= m.height-1 {
+		if m.help || m.settings.open {
+			return m, nil
+		}
+		if msg.Y == 0 {
+			return m, m.handleHeaderClick(msg.X)
+		}
+		bh := m.bodyHeight()
+		if msg.Y < 1 || msg.Y >= 1+bh {
 			return m, nil
 		}
 		msg.Y--
-		return m, m.views[m.active].Update(msg)
+		return m, m.activeView().Update(msg)
 	case tea.MouseWheelMsg:
-		if m.help || msg.Y < 1 || msg.Y >= m.height-1 {
+		if m.help || m.settings.open {
+			return m, nil
+		}
+		bh := m.bodyHeight()
+		if msg.Y < 1 || msg.Y >= 1+bh {
 			return m, nil
 		}
 		msg.Y--
-		return m, m.views[m.active].Update(msg)
+		return m, m.activeView().Update(msg)
 	case storeEventMsg:
 		return m, tea.Batch(m.storeEvent(core.Event(msg)), m.env.wait(m.waitForEvent()))
 	case storeClosedMsg:
@@ -241,9 +297,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = statusMsg{}
 		}
 		return m, nil
+	case openTabMsg:
+		return m, m.openSessionTab(msg.id, msg.title)
+	case openDocMsg:
+		return m, m.openDocTab(msg.path, msg.title, msg.content)
 	case navigateMsg:
 		if msg.back {
-			return m, m.switchTo(m.prev)
+			target := m.prev
+			if target == viewTranscript {
+				target = viewSessions
+			}
+			return m, m.switchTo(target)
 		}
 		return m, m.switchTo(msg.to)
 	case launchMsg:
@@ -281,7 +345,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	}
-	v := m.views[m.active]
+	if m.settings.open {
+		return m.settingsKey(msg)
+	}
+	v := m.activeView()
 	if v.Capturing() {
 		return v.Update(msg)
 	}
@@ -290,6 +357,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.quit()
 	case key.Matches(msg, k.Help):
 		m.help = true
+	case key.Matches(msg, k.Settings):
+		m.settings.open = true
+	case key.Matches(msg, k.StatusBar):
+		m.toggleStatusBar()
+		return m.resizeViews()
 	case key.Matches(msg, k.Theme):
 		return m.nextTheme()
 	case key.Matches(msg, k.Sessions):
@@ -298,6 +370,16 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.switchTo(viewLive)
 	case key.Matches(msg, k.Usage):
 		return m.switchTo(viewUsage)
+	case key.Matches(msg, k.CloseTab):
+		if m.active == viewTranscript && m.activeTab >= 0 {
+			return m.closeTab(m.activeTab)
+		}
+	case key.Matches(msg, k.NextTab):
+		return m.cycleTab(1)
+	case key.Matches(msg, k.PrevTab):
+		return m.cycleTab(-1)
+	case key.Matches(msg, k.Yank):
+		return m.yankSelected()
 	case key.Matches(msg, k.Open):
 		sel, ok := v.(selector)
 		if !ok {
@@ -307,12 +389,58 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		if !ok {
 			return nil
 		}
-		open := m.views[viewTranscript].Update(openMsg{id: s.ID})
-		return tea.Batch(open, m.switchTo(viewTranscript))
+		return m.openSessionTab(s.ID, "")
+	case isOpenTabShortcut(msg.String()):
+		idx := int(msg.String()[0] - '4')
+		if idx >= 0 && idx < len(m.openTabs) {
+			return m.activateTab(idx)
+		}
 	default:
 		return v.Update(msg)
 	}
 	return nil
+}
+
+func isOpenTabShortcut(s string) bool {
+	return len(s) == 1 && s[0] >= '4' && s[0] <= '9'
+}
+
+func (m *Model) toggleStatusBar() {
+	m.statusLine.Enabled = !m.statusLine.Enabled
+}
+
+func (m *Model) yankSelected() tea.Cmd {
+	if m.active == viewTranscript && m.activeTab >= 0 && m.activeTab < len(m.openTabs) {
+		tab := m.openTabs[m.activeTab]
+		if tab.kind == tabMarkdown {
+			txt := tab.doc.path
+			return tea.Batch(tea.SetClipboard(txt), status("Copied: %s", truncate(oneLine(txt), 60)))
+		}
+		if tab.transcript != nil {
+			if txt := tab.transcript.yankText(); txt != "" {
+				return tea.Batch(tea.SetClipboard(txt), status("Copied: %s", truncate(oneLine(txt), 60)))
+			}
+			if tab.transcript.sess.ID != "" {
+				cmd := resumeCommand(tab.transcript.sess)
+				return tea.Batch(tea.SetClipboard(cmd), status("Copied: %s", cmd))
+			}
+		}
+		return nil
+	}
+	if sel, ok := m.activeView().(selector); ok {
+		if s, ok := sel.Selected(); ok {
+			cmd := resumeCommand(s)
+			return tea.Batch(tea.SetClipboard(cmd), status("Copied: %s", cmd))
+		}
+	}
+	return nil
+}
+
+func resumeCommand(s core.Session) string {
+	if s.Source == "agy" {
+		return "agy --resume " + s.ID
+	}
+	return "claude --resume " + s.ID
 }
 
 func (m *Model) nextTheme() tea.Cmd {
@@ -327,17 +455,24 @@ func (m *Model) switchTo(id viewID) tea.Cmd {
 	if id == m.active {
 		return nil
 	}
+	if id == viewTranscript && m.activeTab >= 0 && m.activeTab < len(m.openTabs) {
+		return m.activateTab(m.activeTab)
+	}
 	m.prev = viewSessions // back from a tab goes to Sessions
 	if id == viewTranscript {
 		m.prev = m.active // back from the transcript goes where it was opened
 	}
 	var cmds []tea.Cmd
-	if v, ok := m.views[m.active].(shower); ok {
-		cmds = append(cmds, v.Show(false))
+	if cur := m.activeView(); cur != nil {
+		if sh, ok := cur.(shower); ok {
+			cmds = append(cmds, sh.Show(false))
+		}
 	}
 	m.active = id
-	if v, ok := m.views[id].(shower); ok {
-		cmds = append(cmds, v.Show(true))
+	if next := m.activeView(); next != nil {
+		if sh, ok := next.(shower); ok {
+			cmds = append(cmds, sh.Show(true))
+		}
 	}
 	return tea.Batch(cmds...)
 }
@@ -348,12 +483,21 @@ func (m *Model) quit() tea.Cmd {
 }
 
 func (m *Model) setTheme(i int) tea.Cmd {
-	if i < 0 || i == m.themeIdx {
+	if i < 0 || i >= len(m.themes) || i == m.themeIdx {
 		return nil
 	}
 	m.themeIdx = i
-	m.env.st = newStyles(m.themes[i])
+	return m.applyAppearance()
+}
+
+func (m *Model) applyAppearance() tea.Cmd {
+	m.headerHits = nil
+	m.env.st = newStylesWith(m.themes[m.themeIdx], m.typo, m.env.layout)
 	return m.broadcast(themeMsg{})
+}
+
+func clampPreviewRatio(r float64) float64 {
+	return min(max(r, 0.2), 0.8)
 }
 
 func (m *Model) storeEvent(ev core.Event) tea.Cmd {
@@ -371,13 +515,24 @@ func (m *Model) storeEvent(ev core.Event) tea.Cmd {
 func (m *Model) refresh() tea.Cmd {
 	m.env.setSessions(m.env.store.Sessions())
 	m.env.limits, m.env.limitsAt = m.env.store.Limits()
+	for _, tab := range m.openTabs {
+		if tab.kind == tabTranscript && tab.transcript.titleOverride == "" {
+			if s, ok := m.env.session(tab.key); ok && s.Title != "" {
+				tab.title = s.Title
+			}
+		}
+	}
 	return m.broadcast(sessionsMsg{})
 }
 
 func (m *Model) broadcast(msg tea.Msg) tea.Cmd {
-	cmds := make([]tea.Cmd, 0, len(m.views))
-	for _, v := range m.views {
-		cmds = append(cmds, v.Update(msg))
+	cmds := make([]tea.Cmd, 0, 4+len(m.openTabs))
+	for i := range 3 {
+		cmds = append(cmds, m.views[i].Update(msg))
+	}
+	cmds = append(cmds, m.defaultTranscript.Update(msg))
+	for _, tab := range m.openTabs {
+		cmds = append(cmds, tab.view().Update(msg))
 	}
 	return tea.Batch(cmds...)
 }
@@ -395,10 +550,18 @@ func (m *Model) View() tea.View {
 	if m.width <= 0 || m.height <= 0 {
 		return v
 	}
-	body := m.views[m.active].View()
-	screen := m.header() + "\n" + clip(body, m.width, m.height-2) + "\n" + m.footer()
-	if m.help {
+	body := m.activeView().View()
+	var screen string
+	if m.statusLine.Enabled {
+		screen = m.header() + "\n" + clip(body, m.width, m.bodyHeight()) + "\n" + m.renderStatusBar() + "\n" + m.footer()
+	} else {
+		screen = m.header() + "\n" + clip(body, m.width, m.bodyHeight()) + "\n" + m.footer()
+	}
+	switch {
+	case m.help:
 		screen = m.overlayHelp(screen)
+	case m.settings.open:
+		screen = m.overlaySettings(screen)
 	}
 	v.SetContent(screen)
 	return v
@@ -417,82 +580,6 @@ func (m *Model) windowTitle() string {
 	return "ccdeck"
 }
 
-// header is the tab bar on the left and live counts on the right.
-func (m *Model) header() string {
-	st := m.env.st
-	k := m.env.keys
-	left := " " + st.brand.Render("ccdeck") + "  "
-	tabs := []struct {
-		id viewID
-		b  key.Binding
-	}{{viewSessions, k.Sessions}, {viewLive, k.Live}, {viewUsage, k.Usage}}
-	for _, t := range tabs {
-		style := st.tab
-		if t.id == m.active {
-			style = st.tabActive
-		}
-		left += st.muted.Render(keyLabel(t.b, 1)) + " " + style.Render(viewTitles[t.id]) + "  "
-	}
-	if m.active == viewTranscript {
-		left += st.faint.Render("›") + " " + st.tabActive.Render(viewTitles[viewTranscript])
-	}
-
-	// The right side gives way step by step: the counts lose their words,
-	// the rate-limit badge its reset time and then the room around it, then
-	// the badge goes, then the counts. The counts keep the right edge, and
-	// at least a space separates the sides.
-	right := ""
-	for _, spec := range []struct {
-		showBadge, reset, compact bool
-		sep                       string
-	}{
-		{true, true, false, "  "},
-		{true, true, true, "  "},
-		{true, false, true, "  "},
-		{true, false, true, " "},
-		{false, false, true, ""},
-	} {
-		right = m.counts(spec.compact) + " "
-		if spec.showBadge {
-			if badge := m.limitBadge(spec.reset); badge != "" {
-				right = badge + st.faint.Render(spec.sep) + right
-			}
-		}
-		if width(left)+1+width(right) <= m.width {
-			break
-		}
-		right = ""
-	}
-	gap := max(0, m.width-width(left)-width(right))
-	return truncate(left+strings.Repeat(" ", gap)+right, m.width)
-}
-
-// counts summarises live sessions: waiting first, because it needs you.
-// Compact drops the words and keeps the glyphs.
-func (m *Model) counts(compact bool) string {
-	st := m.env.st
-	n := map[core.Status]int{}
-	for _, s := range m.env.sessions {
-		n[s.Status()]++
-	}
-	var parts []string
-	for _, s := range []core.Status{core.StatusWaiting, core.StatusBusy, core.StatusIdle, core.StatusUnknown} {
-		switch {
-		case n[s] == 0:
-		case compact:
-			parts = append(parts, st.statusStyle(s).Render(statusGlyph(s)+itoa(n[s])))
-		default:
-			parts = append(parts, st.statusStyle(s).Render(statusGlyph(s)+" "+itoa(n[s])+" "+statusWord(s)))
-		}
-	}
-	total := itoa(len(m.env.sessions))
-	if !compact {
-		total += " sessions"
-	}
-	parts = append(parts, st.muted.Render(total))
-	return strings.Join(parts, st.faint.Render("  "))
-}
-
 // footer is a transient message, or the active view's key hints.
 func (m *Model) footer() string {
 	st := m.env.st
@@ -503,8 +590,8 @@ func (m *Model) footer() string {
 		}
 		return " " + style.Render(truncate(oneLine(m.status.text), m.width-2))
 	}
-	global := renderHints(st, []key.Binding{m.env.keys.Help, m.env.keys.Quit}, m.width-2)
-	local := renderHints(st, m.views[m.active].Hints(), m.width-width(global)-5)
+	global := renderHints(st, []key.Binding{m.env.keys.Settings, m.env.keys.Help, m.env.keys.Quit}, m.width-2)
+	local := renderHints(st, m.activeView().Hints(), m.width-width(global)-5)
 	gap := max(1, m.width-2-width(local)-width(global))
 	return truncate(" "+local+strings.Repeat(" ", gap)+global+" ", m.width)
 }
@@ -565,8 +652,8 @@ func (m *Model) helpBox() string {
 	}
 	body += "\n\n" + st.muted.Render(keyLabel(m.env.keys.Help, 1)+" or "+keyLabel(m.env.keys.Back, 1)+" to close")
 	box := st.overlay.Render(body)
-	if lipgloss.Height(box) > m.height {
-		box = clip(box, m.width, m.height) // too tall: cut, never pad
+	if lipgloss.Width(box) > m.width || lipgloss.Height(box) > m.height {
+		box = clip(box, m.width, min(lipgloss.Height(box), m.height)) // too large: cut, never pad
 	}
 	return box
 }

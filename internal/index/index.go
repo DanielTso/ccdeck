@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,6 +80,7 @@ type Stats struct {
 // tuning holds what tests change; New uses defaultTuning.
 type tuning struct {
 	procs    claude.ProcessChecker
+	sampler  claude.ResourceSampler
 	debounce time.Duration // quiet time collected before acting on file events
 	poll     time.Duration // registry and live-session check
 	sweep    time.Duration // full rescan of every transcript
@@ -102,6 +104,7 @@ const followedMax = 24
 func defaultTuning() tuning {
 	return tuning{
 		procs:    claude.SystemProcesses(),
+		sampler:  claude.SystemResourceSampler(),
 		debounce: 100 * time.Millisecond,
 		poll:     2 * time.Second,
 		sweep:    30 * time.Second,
@@ -166,8 +169,9 @@ type Store struct {
 
 // published is what the public methods read for one session.
 type published struct {
-	sum  core.Session
-	days dayBuckets // usage over time, main thread and subagents
+	sum      core.Session
+	days     dayBuckets        // usage over time, main thread and subagents
+	subPaths map[string]string // subagent id -> transcript path
 }
 
 var _ core.Store = (*Store)(nil)
@@ -308,7 +312,11 @@ func (s *Store) Sessions() []core.Session {
 			return strings.Compare(a.ID, b.ID)
 		})
 	}
-	return slices.Clone(s.sorted)
+	out := make([]core.Session, len(s.sorted))
+	for i, sess := range s.sorted {
+		out[i] = cloneSession(sess)
+	}
+	return out
 }
 
 // Session returns one session by id.
@@ -316,22 +324,47 @@ func (s *Store) Session(id string) (core.Session, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.sums[id]
-	return p.sum, ok
+	if !ok {
+		return core.Session{}, false
+	}
+	return cloneSession(p.sum), true
+}
+
+func cloneSession(s core.Session) core.Session {
+	s.Usage = maps.Clone(s.Usage)
+	s.Recent = slices.Clone(s.Recent)
+	s.Subagents = slices.Clone(s.Subagents)
+	if s.Live != nil {
+		cp := *s.Live
+		if cp.Resources != nil {
+			res := *cp.Resources
+			cp.Resources = &res
+		}
+		s.Live = &cp
+	}
+	if s.Meter != nil {
+		cp := *s.Meter
+		s.Meter = &cp
+	}
+	return s
 }
 
 // Entries returns up to limit most recent conversation entries of a
-// session's main thread, oldest first; limit <= 0 means all. The
-// conversations of recently viewed sessions are kept and extended as their
-// transcripts grow. A live session with no transcript yet has no entries.
+// session's main thread (or a subagent's transcript), oldest first;
+// limit <= 0 means all. The conversations of recently viewed sessions are
+// kept and extended as their transcripts grow. A live session with no
+// transcript yet has no entries.
 func (s *Store) Entries(id string, limit int) ([]core.Entry, error) {
-	sum, ok := s.Session(id)
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownSession, id)
+	if sum, ok := s.Session(id); ok {
+		if sum.Path == "" {
+			return nil, nil
+		}
+		return s.conv.entries(id, sum.Path, limit)
 	}
-	if sum.Path == "" {
-		return nil, nil
+	if subPath, ok := s.subagentPath(id); ok {
+		return s.conv.entries(id, subPath, limit)
 	}
-	return s.conv.entries(id, sum.Path, limit)
+	return nil, fmt.Errorf("%w: %s", ErrUnknownSession, id)
 }
 
 // Limits returns the rate-limit windows of the newest status-line report

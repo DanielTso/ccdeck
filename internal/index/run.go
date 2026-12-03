@@ -202,9 +202,12 @@ func (s *Store) process() {
 // pollLive is the safety net that runs every poll interval: it notices
 // dead processes and extends the transcripts of live sessions.
 func (s *Store) pollLive() {
-	s.refreshLive()
+	reconciled := s.refreshLive()
 	s.refreshMeters()
 	for id := range s.regs {
+		if reconciled[id] {
+			continue
+		}
 		if t, ok := s.tracked[id]; ok {
 			s.refresh(id, t.path)
 		}
@@ -343,7 +346,7 @@ func (s *Store) beingRewritten(r claude.Registration) bool {
 // refreshLive rereads the registry and republishes the sessions whose live
 // state changed. A live session with no transcript is listed; it is
 // dropped again when its process goes away.
-func (s *Store) refreshLive() {
+func (s *Store) refreshLive() map[string]bool {
 	old := s.regs
 	s.regs = s.readRegistry()
 	for id, was := range old {
@@ -357,14 +360,20 @@ func (s *Store) refreshLive() {
 			ids = append(ids, id)
 		}
 	}
+	var reconciled map[string]bool
 	for _, id := range ids {
 		was, wasLive := old[id]
 		now, isLive := s.regs[id]
 		if wasLive == isLive && reflect.DeepEqual(was, now) {
 			continue
 		}
+		if reconciled == nil {
+			reconciled = make(map[string]bool, len(ids))
+		}
+		reconciled[id] = true
 		s.reconcile(id, "", true)
 	}
+	return reconciled
 }
 
 // publish rebuilds t's summary and, when it differs from the published
@@ -372,12 +381,21 @@ func (s *Store) refreshLive() {
 // transcript grew, which subscribers hear about as EntriesChanged.
 func (s *Store) publish(t *tracked, entries, syncLimits bool) {
 	sum := s.summarize(t, time.Now())
+	var subPaths map[string]string
+	if len(t.subs) > 0 {
+		subPaths = make(map[string]string, len(t.subs))
+		for p, sa := range t.subs {
+			subPaths[sa.id] = p
+		}
+	}
 	s.mu.Lock()
 	old, ok := s.sums[t.id]
 	changed := !ok || !reflect.DeepEqual(old.sum, sum)
-	if changed {
-		s.sums[t.id] = published{sum: sum, days: t.dayBuckets()}
-		s.sorted = nil
+	if changed || !maps.Equal(old.subPaths, subPaths) {
+		s.sums[t.id] = published{sum: sum, days: t.dayBuckets(), subPaths: subPaths}
+		if changed {
+			s.sorted = nil
+		}
 	}
 	s.mu.Unlock()
 	if changed {

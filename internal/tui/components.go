@@ -269,19 +269,8 @@ func projectName(dir string) string {
 
 // Status, gauge and badge widgets.
 
-func statusGlyph(s core.Status) string {
-	switch s {
-	case core.StatusBusy:
-		return "●"
-	case core.StatusIdle:
-		return "○"
-	case core.StatusWaiting:
-		return "◆"
-	case core.StatusEnded:
-		return "·"
-	default:
-		return "?"
-	}
+func (st styles) statusGlyph(s core.Status) string {
+	return st.glyphSet().status(s)
 }
 
 func statusWord(s core.Status) string {
@@ -296,12 +285,12 @@ func statusWord(s core.Status) string {
 // mark is the status glyph alone, coloured. Each status has its own shape,
 // so colour is never the only signal.
 func (st styles) mark(s core.Status) string {
-	return st.statusStyle(s).Render(statusGlyph(s))
+	return st.statusStyle(s).Render(st.statusGlyph(s))
 }
 
 // badge is the status glyph and word, coloured.
 func (st styles) badge(s core.Status) string {
-	return st.statusStyle(s).Render(statusGlyph(s) + " " + statusWord(s))
+	return st.statusStyle(s).Render(st.statusGlyph(s) + " " + statusWord(s))
 }
 
 // gaugeStyle picks the gauge colour for a fill percentage.
@@ -366,6 +355,7 @@ func (st styles) on(bg color.Color) styles {
 	b := func(s lipgloss.Style) lipgloss.Style { return s.Background(bg) }
 	st.text, st.bold, st.muted, st.faint = b(st.text), b(st.bold), b(st.muted), b(st.faint)
 	st.accent, st.err, st.marker = b(st.accent), b(st.err), b(st.marker)
+	st.brand, st.tab, st.tabActive, st.key = b(st.brand), b(st.tab), b(st.tabActive), b(st.key)
 	status := make(map[core.Status]lipgloss.Style, len(st.status))
 	for k, v := range st.status {
 		status[k] = b(v)

@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DanielTso/ccdeck/internal/config"
 	"github.com/DanielTso/ccdeck/internal/core"
@@ -246,7 +248,8 @@ func TestTUIOptions(t *testing.T) {
 	if o.Theme != "mine" || o.Themes["mine"].Base != "paper" || o.Themes["mine"].Colors["accent"] != "#ff8800" {
 		t.Errorf("themes not carried over: %+v", o)
 	}
-	if o.Layout != (tui.Layout{PreviewRatio: 0.4, LivePanes: 6, GroupByProject: true}) || o.Keys["quit"][0] != "x" {
+	wantLayout := tui.Layout{PreviewRatio: 0.4, HidePreview: true, LivePanes: 6, GroupByProject: true}
+	if !reflect.DeepEqual(o.Layout, wantLayout) || o.Keys["quit"][0] != "x" {
 		t.Errorf("layout or keys not carried over: %+v", o)
 	}
 	if _, err := tui.New(o); err != nil {
@@ -254,6 +257,326 @@ func TestTUIOptions(t *testing.T) {
 	}
 	if o := tuiOptions(cfg, "paper", st, l); o.Theme != "paper" {
 		t.Errorf("--theme does not override the config: %q", o.Theme)
+	}
+}
+
+func TestTUIOptionsTranslations(t *testing.T) {
+	cfg := config.Default()
+	cfg.Layout = config.Layout{
+		PreviewRatio:   0.65,
+		ShowPreview:    true,
+		LivePanes:      8,
+		LiveLayout:     config.LiveMainSide,
+		GroupByProject: true,
+		PaneColorMode:  config.PaneColorByProject,
+		PaneColors:     []string{"#112233", "202"},
+		Panes: map[string]config.PaneColors{
+			"list":   {Border: "#111", Title: "#222"},
+			"live_1": {Badge: "15"},
+		},
+	}
+	cfg.Typography = config.Typography{
+		Glyphs:   config.GlyphsNerd,
+		Borders:  config.BordersThick,
+		Density:  config.DensityComfortable,
+		TabStyle: config.TabBracket,
+		Italic:   false,
+		Markdown: false,
+	}
+	cfg.StatusLine = config.StatusLine{
+		Enabled:       false,
+		ShowResources: false,
+		ShowBurnRate:  false,
+		ShowSelfMem:   true,
+	}
+
+	st := demo.New(demo.Options{})
+	l := newLauncher(cfg, settings{})
+	o := tuiOptions(cfg, "", st, l)
+	cfg.Layout.PaneColors[0] = "#000000"
+
+	wantLayout := tui.Layout{
+		PreviewRatio:   0.65,
+		HidePreview:    false,
+		LivePanes:      8,
+		LiveLayout:     config.LiveMainSide,
+		GroupByProject: true,
+		PaneColorMode:  config.PaneColorByProject,
+		PaneColors:     []string{"#112233", "202"},
+		Panes: map[string]tui.PaneColorSpec{
+			"list":   {Border: "#111", Title: "#222"},
+			"live_1": {Badge: "15"},
+		},
+	}
+	if !reflect.DeepEqual(o.Layout, wantLayout) {
+		t.Errorf("Layout = %+v, want %+v", o.Layout, wantLayout)
+	}
+	wantTypography := tui.Typography{
+		Glyphs:     config.GlyphsNerd,
+		Borders:    config.BordersThick,
+		Density:    config.DensityComfortable,
+		TabStyle:   config.TabBracket,
+		NoItalic:   true,
+		NoMarkdown: true,
+	}
+	if o.Typography != wantTypography {
+		t.Errorf("Typography = %+v, want %+v", o.Typography, wantTypography)
+	}
+	wantStatusLine := tui.StatusLine{
+		Enabled:       false,
+		ShowResources: false,
+		ShowBurnRate:  false,
+		ShowSelfMem:   true,
+	}
+	if o.StatusLine != wantStatusLine {
+		t.Errorf("StatusLine = %+v, want %+v", o.StatusLine, wantStatusLine)
+	}
+	if _, err := tui.New(o); err != nil {
+		t.Errorf("tui.New rejected translated options: %v", err)
+	}
+}
+
+func TestTUIOptionsWithSave(t *testing.T) {
+	isolate(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	writeFile(t, cfgPath, `theme = "ember"
+
+[resume]
+mode = "tab"
+claude = "/usr/local/bin/claude"
+agy = "/usr/local/bin/agy"
+
+[keys]
+quit = ["x"]
+
+[themes.mine]
+base = "paper"
+accent = "#ff8800"
+
+[prices."claude-test-1"]
+input = 3.0
+output = 15.0
+cache_read = 0.3
+cache_write_5m = 3.75
+cache_write_1h = 6.0
+`)
+
+	loaded, err := loadConfig(settings{configPath: cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := demo.New(demo.Options{})
+	l := newLauncher(loaded.Config, settings{})
+	o := tuiOptionsWithSave(loaded, "", st, l)
+	if o.SaveSettings == nil {
+		t.Fatal("SaveSettings callback is nil")
+	}
+
+	err = o.SaveSettings(tui.SavedSettings{
+		Theme: "mine",
+		Layout: tui.Layout{
+			PreviewRatio:   0.7,
+			HidePreview:    true,
+			LivePanes:      6,
+			LiveLayout:     config.LiveColumns,
+			GroupByProject: true,
+			PaneColorMode:  config.PaneColorBySource,
+			PaneColors:     []string{"#abcdef", "202"},
+			Panes: map[string]tui.PaneColorSpec{
+				"preview": {Border: "#111", Title: "#222", Badge: "15"},
+			},
+		},
+		Typography: tui.Typography{
+			Glyphs:     config.GlyphsASCII,
+			Borders:    config.BordersSharp,
+			Density:    config.DensityComfortable,
+			TabStyle:   config.TabUnderline,
+			NoItalic:   true,
+			NoMarkdown: true,
+		},
+		StatusLine: tui.StatusLine{
+			Enabled:       false,
+			ShowResources: false,
+			ShowBurnRate:  true,
+			ShowSelfMem:   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	got, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload saved config: %v", err)
+	}
+	if got.Theme != "mine" {
+		t.Errorf("Theme = %q, want mine", got.Theme)
+	}
+	wantLayout := config.Layout{
+		PreviewRatio:   0.7,
+		ShowPreview:    false,
+		LivePanes:      6,
+		LiveLayout:     config.LiveColumns,
+		GroupByProject: true,
+		PaneColorMode:  config.PaneColorBySource,
+		PaneColors:     []string{"#abcdef", "202"},
+		Panes: map[string]config.PaneColors{
+			"preview": {Border: "#111", Title: "#222", Badge: "15"},
+		},
+	}
+	if !reflect.DeepEqual(got.Layout, wantLayout) {
+		t.Errorf("Layout = %+v, want %+v", got.Layout, wantLayout)
+	}
+	wantTypography := config.Typography{
+		Glyphs:   config.GlyphsASCII,
+		Borders:  config.BordersSharp,
+		Density:  config.DensityComfortable,
+		TabStyle: config.TabUnderline,
+		Italic:   false,
+		Markdown: false,
+	}
+	if got.Typography != wantTypography {
+		t.Errorf("Typography = %+v, want %+v", got.Typography, wantTypography)
+	}
+	wantStatusLine := config.StatusLine{
+		Enabled:       false,
+		ShowResources: false,
+		ShowBurnRate:  true,
+		ShowSelfMem:   true,
+	}
+	if got.StatusLine != wantStatusLine {
+		t.Errorf("StatusLine = %+v, want %+v", got.StatusLine, wantStatusLine)
+	}
+	if !reflect.DeepEqual(got.Resume, loaded.Resume) {
+		t.Errorf("Resume changed: got %+v, want %+v", got.Resume, loaded.Resume)
+	}
+	if !reflect.DeepEqual(got.Keys, loaded.Keys) {
+		t.Errorf("Keys changed: got %+v, want %+v", got.Keys, loaded.Keys)
+	}
+	if !reflect.DeepEqual(got.Themes, loaded.Themes) {
+		t.Errorf("Themes changed: got %+v, want %+v", got.Themes, loaded.Themes)
+	}
+	if !reflect.DeepEqual(got.Prices, loaded.Prices) {
+		t.Errorf("Prices changed: got %+v, want %+v", got.Prices, loaded.Prices)
+	}
+
+	// Zero-value Layout and Typography in SavedSettings fall back to defaults so config.Save validates.
+	if err := o.SaveSettings(tui.SavedSettings{Theme: "paper"}); err != nil {
+		t.Fatalf("SaveSettings with zero-value Layout/Typography: %v", err)
+	}
+	gotDefaulted, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload defaulted saved config: %v", err)
+	}
+	if gotDefaulted.Theme != "paper" || gotDefaulted.Layout.PreviewRatio != config.Default().Layout.PreviewRatio || gotDefaulted.Typography.Glyphs != config.Default().Typography.Glyphs {
+		t.Errorf("unexpected defaulted config: %+v", gotDefaulted)
+	}
+	if !reflect.DeepEqual(gotDefaulted.Prices, loaded.Prices) || !reflect.DeepEqual(gotDefaulted.Keys, loaded.Keys) || !reflect.DeepEqual(gotDefaulted.Resume, loaded.Resume) {
+		t.Errorf("preserved sections lost on second save: %+v", gotDefaulted)
+	}
+}
+
+func TestTUIOptionsWithSaveReloadsAndPreservesThemeOverride(t *testing.T) {
+	isolate(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	initial := `theme = "ember"
+
+[prices."claude-old"]
+input = 1.0
+output = 2.0
+cache_read = 0.1
+cache_write_5m = 1.25
+cache_write_1h = 2.0
+`
+	writeFile(t, cfgPath, initial)
+
+	loaded, err := loadConfig(settings{configPath: cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := demo.New(demo.Options{})
+	l := newLauncher(loaded.Config, settings{})
+	o := tuiOptionsWithSave(loaded, "contrast", st, l)
+	if o.Theme != "contrast" {
+		t.Fatalf("initial o.Theme = %q, want contrast", o.Theme)
+	}
+
+	// Simulate an external edit adding a new price entry on disk after startup.
+	external := initial + `
+[prices."claude-new"]
+input = 5.0
+output = 25.0
+cache_read = 0.5
+cache_write_5m = 6.25
+cache_write_1h = 10.0
+`
+	writeFile(t, cfgPath, external)
+
+	// Saving while Theme still equals --theme override must preserve config.toml's
+	// theme ("ember") and keep the external Prices edit.
+	if err := o.SaveSettings(tui.SavedSettings{
+		Theme: "contrast",
+		Layout: tui.Layout{
+			PreviewRatio: 0.65,
+			LivePanes:    8,
+		},
+	}); err != nil {
+		t.Fatalf("SaveSettings with --theme unchanged: %v", err)
+	}
+
+	got, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if got.Theme != "ember" {
+		t.Errorf("Theme = %q, want ember (CLI --theme override must not clobber config.toml)", got.Theme)
+	}
+	if got.Layout.PreviewRatio != 0.65 || got.Layout.LivePanes != 8 {
+		t.Errorf("Layout = %+v, want PreviewRatio=0.65 LivePanes=8", got.Layout)
+	}
+	if _, ok := got.Prices["claude-new"]; !ok {
+		t.Errorf("external Prices edit lost on save: %+v", got.Prices)
+	}
+	if _, ok := got.Prices["claude-old"]; !ok {
+		t.Errorf("existing Prices entry lost on save: %+v", got.Prices)
+	}
+
+	// Explicitly choosing a different theme in the UI updates config.toml.
+	if err := o.SaveSettings(tui.SavedSettings{Theme: "paper"}); err != nil {
+		t.Fatalf("SaveSettings with explicit theme change: %v", err)
+	}
+	gotChanged, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload after theme change: %v", err)
+	}
+	if gotChanged.Theme != "paper" {
+		t.Errorf("Theme = %q, want paper", gotChanged.Theme)
+	}
+
+	// Explicitly switching to autoTheme ("") updates config.toml to "".
+	if err := o.SaveSettings(tui.SavedSettings{Theme: ""}); err != nil {
+		t.Fatalf("SaveSettings with autoTheme: %v", err)
+	}
+	gotAuto, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("reload after autoTheme: %v", err)
+	}
+	if gotAuto.Theme != "" {
+		t.Errorf("Theme = %q, want empty (autoTheme)", gotAuto.Theme)
+	}
+
+	// Corrupt user edit on disk must return an error without clobbering the file.
+	const corrupt = "[layout]\nlive_panes = 0\n"
+	writeFile(t, cfgPath, corrupt)
+	if err := o.SaveSettings(tui.SavedSettings{Theme: "paper"}); err == nil {
+		t.Fatal("SaveSettings succeeded despite invalid config.toml on disk")
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != corrupt {
+		t.Errorf("corrupt config file was overwritten: got %q, want %q", string(raw), corrupt)
 	}
 }
 
@@ -340,7 +663,7 @@ func TestPrintedTranscriptFieldsAreCleaned(t *testing.T) {
 			os.Getpid(), id, jsonString(t, cwd), f[19], jsonString(t, "n"+evil)))
 	}
 
-	for _, args := range [][]string{{"list"}, {"show", id[:6]}, {"doctor"}} {
+	for _, args := range [][]string{{"list"}, {"show", id[:6]}, {"show", id[:6], "--markdown"}, {"doctor"}} {
 		t.Run(args[0], func(t *testing.T) {
 			out, err := run(t, append(args, "--claude-dir", dir)...)
 			if err != nil {
@@ -716,4 +1039,193 @@ func TestLaunchAgyDir(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShowMarkdown(t *testing.T) {
+	dir := isolate(t)
+
+	out, err := run(t, "show", fixtureID[:6], "--markdown", "--claude-dir", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"# " + fixtureTitle,
+		"- **Session:** `" + fixtureID + "`",
+		"- **Model:** claude-test-1",
+		"## Token Usage",
+		"| Model | Total | Fresh | Input | Output | Cache Read | Cache Write |",
+		"| claude-test-1 |",
+		"## Conversation",
+		"### You (",
+		"Make the widgets tidier",
+		"### Assistant (",
+		"Tidied.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show --markdown lacks %q:\n%s", want, out)
+		}
+	}
+
+	_, err = run(t, "show", fixtureID[:6], "--json", "--markdown", "--claude-dir", dir)
+	if err == nil || !strings.Contains(err.Error(), "--json and --markdown cannot be used together") {
+		t.Errorf("--json --markdown: err = %v", err)
+	}
+}
+
+func TestWriteShowMarkdownSections(t *testing.T) {
+	now := time.Date(2026, 1, 10, 10, 5, 0, 0, time.UTC)
+	sess := core.Session{
+		ID:            "abcd1234-0000-4000-8000-000000000001",
+		Source:        "claude",
+		ProjectDir:    "/work/widgets",
+		GitBranch:     "main",
+		Model:         "claude-sonnet-4",
+		StartedAt:     now.Add(-5 * time.Minute),
+		LastActivity:  now.Add(-1 * time.Minute),
+		Turns:         2,
+		Messages:      2,
+		ToolCalls:     1,
+		ContextTokens: 50000,
+		ContextWindow: 200000,
+		CostUSD:       0.42,
+		CostKind:      core.CostEstimated,
+		Usage: map[string]core.Usage{
+			"claude-sonnet-4": {Input: 1000, Output: 200, CacheRead: 3000, CacheWrite5m: 500},
+		},
+		Subagents: []core.Subagent{
+			{
+				ID:          "subagent-99887766",
+				Type:        "Explore",
+				Description: "Check widget layout",
+				Usage:       core.Usage{Input: 400, Output: 100},
+			},
+		},
+	}
+	entries := []core.Entry{
+		{Kind: core.EntryPrompt, Time: now.Add(-4 * time.Minute), Text: "Inspect widgets"},
+		{Kind: core.EntryThinking, Time: now.Add(-3 * time.Minute), Text: "Line one\nLine two"},
+		{Kind: core.EntryToolUse, Time: now.Add(-2 * time.Minute), Tool: "Bash", Text: "go test ./..."},
+		{Kind: core.EntryToolResult, Time: now.Add(-2 * time.Minute), Text: "FAIL\n```nested```", IsError: true},
+		{Kind: core.EntryCommand, Time: now.Add(-1 * time.Minute), Text: "/compact"},
+		{Kind: core.EntryCompact, Time: now.Add(-1 * time.Minute), Text: "Compacted history"},
+		{Kind: core.EntryText, Time: now, Text: "All done."},
+	}
+
+	var buf strings.Builder
+	if err := writeShowMarkdown(&buf, sess, entries, now); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"# " + sess.ID,
+		"- **Source:** claude",
+		"- **Branch:** main",
+		"## Token Usage",
+		"| claude-sonnet-4 | 4.7k | 1.7k | 1k | 200 | 3k | 500 |",
+		"## Subagents",
+		"- **subagent** (`Explore`): Check widget layout — 500 tokens",
+		"## Conversation",
+		"> *Thinking:* (",
+		"> Line two",
+		"**Tool: Bash**",
+		"```text\ngo test ./...\n```",
+		"**Tool Result (error)**",
+		"````text\nFAIL\n```nested```\n````",
+		"### Command",
+		"*Conversation compacted",
+		"### Assistant",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("writeShowMarkdown lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestCompletion(t *testing.T) {
+	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
+		t.Run(shell, func(t *testing.T) {
+			out, err := run(t, "completion", shell)
+			if err != nil {
+				t.Fatalf("completion %s: %v", shell, err)
+			}
+			if !strings.Contains(out, "ccdeck") {
+				t.Errorf("completion %s output missing ccdeck:\n%s", shell, out)
+			}
+		})
+	}
+
+	for _, args := range [][]string{
+		{"completion"},
+		{"completion", "tcsh"},
+		{"completion", "bash", "extra"},
+	} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			if _, err := run(t, args...); err == nil {
+				t.Errorf("%v: expected error, got nil", args)
+			}
+		})
+	}
+}
+
+func TestDoctorTabLauncher(t *testing.T) {
+	clearTabEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{"TMUX", "WT_SESSION", "WEZTERM_PANE", "KITTY_LISTEN_ON", "DISPLAY", "WAYLAND_DISPLAY"} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("none detected", func(t *testing.T) {
+		dir := isolate(t)
+		clearTabEnv(t)
+		out, err := run(t, "doctor", "--claude-dir", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"auto, which means suspend here",
+			"none detected (set TMUX, WT_SESSION, WEZTERM_PANE or KITTY_LISTEN_ON for detached tabs)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor lacks %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("inside tmux keeps tmux-window", func(t *testing.T) {
+		dir := isolate(t)
+		clearTabEnv(t)
+		t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+		out, err := run(t, "doctor", "--claude-dir", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "auto, which means tmux-window here") {
+			t.Errorf("doctor lacks tmux-window auto description:\n%s", out)
+		}
+	})
+
+	t.Run("native tab target", func(t *testing.T) {
+		dir := isolate(t)
+		clearTabEnv(t)
+		binDir := t.TempDir()
+		writeFile(t, filepath.Join(binDir, "wezterm"), "#!/bin/sh\nexit 0\n")
+		if err := os.Chmod(filepath.Join(binDir, "wezterm"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		t.Setenv("WEZTERM_PANE", "1")
+		out, err := run(t, "doctor", "--claude-dir", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"auto, which means WezTerm tab here",
+			"tab launcher      WezTerm tab",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor lacks %q:\n%s", want, out)
+			}
+		}
+	})
 }

@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -57,7 +58,6 @@ type sessionsView struct {
 
 	sort  sortMode
 	scope scopeMode
-	group bool
 
 	filter    textInput
 	filtering bool // the filter input has focus
@@ -74,11 +74,15 @@ type sessionsView struct {
 	selID  string
 	picked bool // the user chose a row; until then the top row stays selected
 
-	entries  map[string][]core.Entry
-	loadErr  map[string]error // why a session's entries could not be read
-	cacheLRU []string         // entries keys, least recently used first
-	reqSeq   map[string]int   // latest loadEntries seq per session
-	loadSeq  int
+	entries     map[string][]core.Entry
+	loadErr     map[string]error // why a session's entries could not be read
+	cacheLRU    []string         // entries keys, least recently used first
+	reqSeq      map[string]int   // latest loadEntries seq per session
+	loadSeq     int
+	lastClickID string
+	lastClickAt time.Time
+	subagentIdx map[string]int
+	docIdx      map[string]int
 }
 
 type (
@@ -97,14 +101,15 @@ type (
 
 func newSessionsView(e *env) *sessionsView {
 	v := &sessionsView{
-		env:     e,
-		group:   e.layout.GroupByProject,
-		cursor:  -1,
-		entries: map[string][]core.Entry{},
-		loadErr: map[string]error{},
-		reqSeq:  map[string]int{},
-		filter:  newTextInput(),
-		search:  newTextInput(),
+		env:         e,
+		cursor:      -1,
+		entries:     map[string][]core.Entry{},
+		loadErr:     map[string]error{},
+		reqSeq:      map[string]int{},
+		subagentIdx: map[string]int{},
+		docIdx:      map[string]int{},
+		filter:      newTextInput(),
+		search:      newTextInput(),
 	}
 	v.filter.Prompt = "/ "
 	v.filter.Placeholder = "filter sessions"
@@ -259,11 +264,24 @@ func (v *sessionsView) key(msg tea.KeyPressMsg) tea.Cmd {
 		v.sort = (v.sort + 1) % sortMode(len(sortNames))
 		return v.rebuild()
 	case key.Matches(msg, k.Group):
-		v.group = !v.group
+		v.env.layout.GroupByProject = !v.env.layout.GroupByProject
 		return v.rebuild()
 	case key.Matches(msg, k.Scope):
 		v.scope = (v.scope + 1) % scopeMode(len(scopeNames))
 		return v.rebuild()
+	case key.Matches(msg, k.TogglePreview):
+		v.env.layout.HidePreview = !v.env.layout.HidePreview
+		return tea.Batch(v.SetSize(v.w, v.h), func() tea.Msg { return layoutChangedMsg{} })
+	case key.Matches(msg, k.ShrinkSplit):
+		v.env.layout.PreviewRatio = clampPreviewRatio(v.env.layout.PreviewRatio - 0.05)
+		return tea.Batch(v.SetSize(v.w, v.h), func() tea.Msg { return layoutChangedMsg{} })
+	case key.Matches(msg, k.GrowSplit):
+		v.env.layout.PreviewRatio = clampPreviewRatio(v.env.layout.PreviewRatio + 0.05)
+		return tea.Batch(v.SetSize(v.w, v.h), func() tea.Msg { return layoutChangedMsg{} })
+	case key.Matches(msg, k.OpenSubagent):
+		return v.openSubagentTab()
+	case key.Matches(msg, k.OpenDoc):
+		return v.openDocTab()
 	case key.Matches(msg, k.Back):
 		if v.filter.Value() != "" {
 			v.filter.Reset()
@@ -271,6 +289,57 @@ func (v *sessionsView) key(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+func (v *sessionsView) openSubagentTab() tea.Cmd {
+	s, ok := v.Selected()
+	if !ok || len(s.Subagents) == 0 {
+		return status("Selected session has no subagents")
+	}
+	idx := v.subagentIdx[s.ID] % len(s.Subagents)
+	v.subagentIdx[s.ID] = (idx + 1) % len(s.Subagents)
+	sub := s.Subagents[idx]
+	label := oneLine(sub.Type)
+	if label == "" {
+		label = oneLine(sub.Description)
+	}
+	if label == "" {
+		label = sub.ID
+	}
+	title := truncate(oneLine(s.Title), 14) + " ▸ " + label
+	return func() tea.Msg { return openTabMsg{id: sub.ID, title: title} }
+}
+
+func (v *sessionsView) openDocTab() tea.Cmd {
+	s, ok := v.Selected()
+	if !ok {
+		return nil
+	}
+	cached := slices.Clone(v.entries[s.ID])
+	store := v.env.store
+	id, dir := s.ID, s.ProjectDir
+	idx := v.docIdx[id]
+	v.docIdx[id] = idx + 1
+	return func() tea.Msg {
+		entries := cached
+		if len(entries) == 0 {
+			var err error
+			entries, err = store.Entries(id, tailEntries)
+			if err != nil {
+				return statusMsg{text: err.Error(), isErr: true}
+			}
+		}
+		paths := extractMarkdownPaths(entries, dir)
+		if len(paths) == 0 {
+			return statusMsg{text: "No referenced .md files found"}
+		}
+		p := paths[idx%len(paths)]
+		content, err := readMarkdownFile(p)
+		if err != nil {
+			return statusMsg{text: err.Error(), isErr: true}
+		}
+		return openDocMsg{path: p, title: filepath.Base(p), content: content}
+	}
 }
 
 func (v *sessionsView) filterKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -445,7 +514,7 @@ func (v *sessionsView) rebuild() tea.Cmd {
 	slices.SortStableFunc(list, v.compare)
 
 	v.rows = v.rows[:0]
-	if v.group {
+	if v.env.layout.GroupByProject {
 		var dirs []string
 		byDir := map[string][]*core.Session{}
 		for _, s := range list {
@@ -601,6 +670,13 @@ func (v *sessionsView) click(x, y int) tea.Cmd {
 	}
 	i := v.offset + y - 1
 	if i < len(v.rows) && v.rows[i].s != nil {
+		s := *v.rows[i].s
+		now := v.env.now()
+		if v.picked && v.selID == s.ID && v.lastClickID == s.ID && !v.lastClickAt.IsZero() && now.Sub(v.lastClickAt) <= 400*time.Millisecond {
+			v.lastClickID, v.lastClickAt = "", time.Time{}
+			return func() tea.Msg { return openTabMsg{id: s.ID, title: s.Title} }
+		}
+		v.lastClickID, v.lastClickAt = s.ID, now
 		return v.pick(i)
 	}
 	return nil
@@ -680,11 +756,18 @@ type sessionsLayout struct {
 }
 
 func (v *sessionsView) layout() sessionsLayout {
+	if v.env.layout.HidePreview {
+		return sessionsLayout{listW: v.w, listH: v.h}
+	}
 	if v.w >= wideLayout {
 		pw := int(math.Round(float64(v.w) * v.env.layout.PreviewRatio))
 		lw := v.w - pw - 1
-		if lw < 44 {
-			lw = 44
+		minLW := 44
+		if v.env.layout.PreviewRatio > 0.55 {
+			minLW = min(44, max(24, v.w-pw-1))
+		}
+		if lw < minLW {
+			lw = minLW
 			pw = v.w - lw - 1
 		}
 		return sessionsLayout{listW: lw, listH: v.h, prevW: pw, prevH: v.h}

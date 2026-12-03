@@ -302,8 +302,9 @@ func (v *usageView) View() string {
 // totals is a line each for today and the last seven days.
 func (v *usageView) totals() []string {
 	st := v.env.st
+	sumTitle := st.paneChrome("usage_summary", 0, core.Session{}, false).titleStyle.Bold(true)
 	if !v.loaded {
-		return []string{" " + st.bold.Render("Usage") + st.muted.Render("  loading daily totals…"), ""}
+		return []string{" " + sumTitle.Render("Usage") + st.muted.Render("  loading daily totals…"), ""}
 	}
 	var week core.DayUsage
 	week.Usage = map[string]core.Usage{}
@@ -388,7 +389,8 @@ func sumUsage(m map[string]core.Usage) core.Usage {
 // column per day, today last.
 func (v *usageView) dayBars() []string {
 	st := v.env.st
-	title := " " + st.bold.Render("Fresh tokens per day") + st.muted.Render(" · today last")
+	sumTitle := st.paneChrome("usage_summary", 0, core.Session{}, false).titleStyle.Bold(true)
+	title := " " + sumTitle.Render("Fresh tokens per day") + st.muted.Render(" · today last")
 	if !v.loaded || len(v.days) == 0 {
 		return []string{title, "", ""}
 	}
@@ -487,7 +489,8 @@ func (v *usageView) modelTable(n int) []string {
 		}
 		cols = cols[:len(cols)-1]
 	}
-	head := " " + st.bold.Render(fit("Model", nameW))
+	modelsTitle := st.paneChrome("usage_models", 1, core.Session{}, false).titleStyle.Bold(true)
+	head := " " + modelsTitle.Render(fit("Model", nameW))
 	for _, c := range cols {
 		head += st.muted.Render(fitRight(c.head, c.w))
 	}
@@ -566,8 +569,9 @@ func (v *usageView) usageColumns() usageCols {
 func (v *usageView) sessionTable(n int) []string {
 	st := v.env.st
 	c := v.usageColumns()
+	sumTitle := st.paneChrome("usage_summary", 0, core.Session{}, false).titleStyle.Bold(true)
 	legend := st.muted.Render("cost: ~ estimate · — no price known ")
-	title := " " + st.bold.Render("Sessions") + st.muted.Render("  live first")
+	title := " " + sumTitle.Render("Sessions") + st.muted.Render("  live first")
 	if gap := v.w - width(title) - width(legend); gap >= 2 {
 		title += strings.Repeat(" ", gap) + legend
 	}

@@ -59,6 +59,9 @@ func failed(s string) line                    { return line{kind: core.EntryTool
 func command(s string) line                   { return line{kind: core.EntryCommand, text: s} }
 func compacted(s string) line                 { return line{kind: core.EntryCompact, text: s} }
 func agent(typ, desc, model string) agentSpec { return agentSpec{typ, desc, model} }
+func res(cpu float64, rssMB int64, procs int) *core.Resources {
+	return &core.Resources{CPUPercent: cpu, RSSBytes: rssMB << 20, ProcCount: procs}
+}
 
 type agentSpec struct{ typ, desc, model string }
 
@@ -76,6 +79,7 @@ type spec struct {
 	reported                          float64
 	turns                             int
 	active                            bool
+	resources                         *core.Resources
 	agents                            []agentSpec
 	convo                             []line
 }
@@ -89,6 +93,7 @@ var specs = []spec{
 		model: opus, ago: 40 * time.Second, length: 95 * time.Minute,
 		status: core.StatusBusy, pid: 41207, name: "orbit-api-3",
 		context: 124_300, window: window, cost: core.CostClaude, turns: 6, active: true,
+		resources: res(46.2, 312, 4),
 		agents: []agentSpec{
 			agent("Explore", "Find every caller of Limiter.Allow", haiku),
 			agent("general-purpose", "Draft metric names that follow the existing conventions", sonnet),
@@ -119,6 +124,7 @@ var specs = []spec{
 		status: core.StatusWaiting, pid: 41388, name: "orbit-api-4",
 		waitingFor: "approve Bash: go test ./internal/payments/... -run TestRefund -count=200 -race",
 		context:    58_900, window: window, cost: core.CostClaude, turns: 2, active: true,
+		resources: res(1.4, 184, 1),
 		convo: []line{
 			prompt("TestRefund fails about one run in twenty on CI. Find out why and fix it properly, no retries."),
 			say("Let me reproduce it locally by running the test many times."),
@@ -137,6 +143,7 @@ var specs = []spec{
 		model: opus, ago: 11 * time.Minute, length: 5 * time.Hour,
 		status: core.StatusIdle, pid: 39920, name: "lattice-1",
 		context: 191_400, window: window, cost: core.CostEstimated, turns: 23,
+		resources: res(0.6, 248, 3),
 		agents: []agentSpec{
 			agent("Explore", "List packages with no internal dependencies", haiku),
 			agent("general-purpose", "Write BUILD files for the proto packages", sonnet),
@@ -213,6 +220,7 @@ var specs = []spec{
 		model: haiku, ago: 2 * time.Minute, length: 15 * time.Minute,
 		status: core.StatusUnknown, pid: 42010, name: "kiln-6",
 		context: 21_000, window: window, cost: core.CostEstimated, turns: 1,
+		resources: res(0.9, 142, 1),
 		convo: []line{
 			prompt("Port the config loader from YAML to TOML and keep reading the old file for one release."),
 			use("Read", "internal/config/load.go"),
@@ -255,6 +263,7 @@ var specs = []spec{
 		id: "5d6e7f80-91a2-4bdc-e3f4-a5b6c7d8e90c", project: root + "kiln", title: "kiln-7",
 		ago: 30 * time.Second, length: 30 * time.Second,
 		status: core.StatusIdle, pid: 42315, name: "kiln-7", cost: core.CostNone,
+		resources: res(0.2, 96, 1),
 	},
 }
 

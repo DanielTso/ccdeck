@@ -1,10 +1,11 @@
 // Package launch implements core.Launcher: it builds the commands that resume,
-// start and focus Claude Code sessions. It never runs them; the one exception
-// is the read-only tmux query that Focus needs to find a session's pane.
+// start and focus Claude Code and Antigravity CLI sessions. It never runs them;
+// the one exception is the read-only tmux query that Focus needs to find a
+// session's pane.
 //
 // Commands are built as argument vectors and nothing passes through a shell.
-// Inside tmux the vector is handed to tmux as separate arguments, which tmux
-// 3.0 and later execute directly.
+// Inside tmux and native terminal tab spawners the vector is handed directly
+// as separate arguments.
 package launch
 
 import (
@@ -26,10 +27,11 @@ type Mode string
 
 // Modes. The values match the [resume] mode setting in the config file.
 const (
-	ModeAuto       Mode = "auto"        // ModeTmuxWindow inside tmux, ModeSuspend otherwise
-	ModeSuspend    Mode = "suspend"     // take over the terminal until claude exits
+	ModeAuto       Mode = "auto"        // ModeTmuxWindow inside tmux, native tab if available, ModeSuspend otherwise
+	ModeSuspend    Mode = "suspend"     // take over the terminal until the harness exits
 	ModeTmuxWindow Mode = "tmux-window" // a new tmux window
 	ModeTmuxSplit  Mode = "tmux-split"  // split the current tmux window
+	ModeTab        Mode = "tab"         // a new tmux window or native terminal tab
 )
 
 // Errors returned, wrapped with detail, when a launch is refused.
@@ -37,6 +39,7 @@ var (
 	ErrClaudeNotFound  = errors.New("claude binary not found")
 	ErrAgyNotFound     = errors.New("agy binary not found")
 	ErrTmuxNotFound    = errors.New("tmux not available")
+	ErrTabUnsupported  = errors.New("terminal tab launch not supported here")
 	ErrNoProjectDir    = errors.New("project directory unavailable")
 	ErrLive            = errors.New("session is already running")
 	ErrBadMode         = errors.New("unknown resume mode")
@@ -146,14 +149,7 @@ func (l *Launcher) Resume(s core.Session, fork bool) (core.Launch, error) {
 		if fork {
 			return core.Launch{}, fmt.Errorf("%w: agy does not support --fork-session", ErrUnsupportedFork)
 		}
-		if err := checkDir(s.ProjectDir); err != nil {
-			return core.Launch{}, err
-		}
-		agyBin, err := l.findAgy()
-		if err != nil {
-			return core.Launch{}, err
-		}
-		return l.build(s.ProjectDir, agyBin, []string{"--resume", s.ID}, agyDirEnv, l.agyDir)
+		return l.buildAgy(s.ProjectDir, []string{"--resume", s.ID})
 	}
 	args := []string{"--resume", s.ID}
 	if fork {
@@ -162,9 +158,46 @@ func (l *Launcher) Resume(s core.Session, fork bool) (core.Launch, error) {
 	return l.buildClaude(s.ProjectDir, args)
 }
 
-// New builds `claude` in dir.
+// New starts a fresh session in dir. It launches claude when available, and
+// falls back to agy automatically if claude is not on PATH.
 func (l *Launcher) New(dir string) (core.Launch, error) {
+	if err := checkDir(dir); err != nil {
+		return core.Launch{}, err
+	}
+	claude, err := l.findClaude()
+	if err == nil {
+		return l.build(dir, claude, nil, configDirEnv, l.claudeDir)
+	}
+	if errors.Is(err, ErrClaudeNotFound) {
+		if agy, agyErr := l.findAgy(); agyErr == nil {
+			return l.build(dir, agy, nil, agyDirEnv, l.agyDir)
+		}
+	}
+	return core.Launch{}, err
+}
+
+// NewForSource starts a fresh session in dir for the given harness source
+// ("agy" launches agy; any other source launches claude).
+func (l *Launcher) NewForSource(dir, source string) (core.Launch, error) {
+	if source == "agy" {
+		return l.buildAgy(dir, nil)
+	}
 	return l.buildClaude(dir, nil)
+}
+
+// DetectTabTarget returns a human-readable description of the tmux window or
+// native terminal tab target that ModeTab or ModeAuto uses in this environment,
+// or "" when none is available.
+func (l *Launcher) DetectTabTarget() string {
+	if l.getenv("TMUX") != "" {
+		if _, err := l.runner.LookPath("tmux"); err == nil {
+			return "tmux window"
+		}
+	}
+	if sp, ok := l.detectNativeTab(); ok {
+		return sp.label
+	}
+	return ""
 }
 
 // Focus finds the tmux pane whose process tree contains the session's process
@@ -207,25 +240,66 @@ func (l *Launcher) buildClaude(dir string, claudeArgs []string) (core.Launch, er
 	return l.build(dir, claude, claudeArgs, configDirEnv, l.claudeDir)
 }
 
+func (l *Launcher) buildAgy(dir string, agyArgs []string) (core.Launch, error) {
+	if err := checkDir(dir); err != nil {
+		return core.Launch{}, err
+	}
+	agyBin, err := l.findAgy()
+	if err != nil {
+		return core.Launch{}, err
+	}
+	return l.build(dir, agyBin, agyArgs, agyDirEnv, l.agyDir)
+}
+
 // build checks everything a launch needs and returns the command.
 func (l *Launcher) build(dir, bin string, args []string, envKey, envVal string) (core.Launch, error) {
 	if err := checkDir(dir); err != nil {
 		return core.Launch{}, err
 	}
-	mode, err := l.effectiveMode()
-	if err != nil {
-		return core.Launch{}, err
-	}
-	if mode == ModeSuspend {
-		cmd := exec.Command(bin, args...)
-		cmd.Dir = dir
-		if envVal != "" {
-			// The child inherits ccdeck's environment, with the tool directory
-			// set last so it wins over any earlier value.
-			cmd.Env = append(l.environ(), envKey+"="+envVal)
+	inTmux := l.getenv("TMUX") != ""
+	switch l.mode {
+	case ModeAuto:
+		if inTmux {
+			return l.buildTmux(ModeTmuxWindow, dir, bin, args, envKey, envVal)
 		}
-		return core.Launch{Cmd: cmd}, nil
+		if sp, ok := l.detectNativeTab(); ok {
+			return sp.launch(dir, bin, args, envKey, envVal), nil
+		}
+		return l.buildSuspend(dir, bin, args, envKey, envVal), nil
+	case ModeTab:
+		if inTmux {
+			return l.buildTmux(ModeTmuxWindow, dir, bin, args, envKey, envVal)
+		}
+		if sp, ok := l.detectNativeTab(); ok {
+			return sp.launch(dir, bin, args, envKey, envVal), nil
+		}
+		return core.Launch{}, fmt.Errorf("%w: not inside tmux, Windows Terminal, WezTerm, Kitty or a supported GUI terminal; use auto or suspend",
+			ErrTabUnsupported)
+	case ModeSuspend:
+		return l.buildSuspend(dir, bin, args, envKey, envVal), nil
+	case ModeTmuxWindow, ModeTmuxSplit:
+		if !inTmux {
+			return core.Launch{}, fmt.Errorf("%w: mode %q only works inside tmux ($TMUX is not set); "+
+				"change [resume] mode in the config file", ErrTmuxNotFound, l.mode)
+		}
+		return l.buildTmux(l.mode, dir, bin, args, envKey, envVal)
+	default:
+		return core.Launch{}, fmt.Errorf("%w %q: use auto, tab, suspend, tmux-window or tmux-split", ErrBadMode, l.mode)
 	}
+}
+
+func (l *Launcher) buildSuspend(dir, bin string, args []string, envKey, envVal string) core.Launch {
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = dir
+	if envKey != "" && envVal != "" {
+		// The child inherits ccdeck's environment, with the tool directory
+		// set last so it wins over any earlier value.
+		cmd.Env = append(l.environ(), envKey+"="+envVal)
+	}
+	return core.Launch{Cmd: cmd}
+}
+
+func (l *Launcher) buildTmux(mode Mode, dir, bin string, args []string, envKey, envVal string) (core.Launch, error) {
 	tmux, err := l.runner.LookPath("tmux")
 	if err != nil {
 		return core.Launch{}, fmt.Errorf("%w: mode %q needs tmux on PATH: %w", ErrTmuxNotFound, mode, err)
@@ -235,7 +309,7 @@ func (l *Launcher) build(dir, bin string, args []string, envKey, envVal string) 
 		sub = "split-window"
 	}
 	argv := []string{sub, "-c", dir}
-	if envVal != "" {
+	if envKey != "" && envVal != "" {
 		// A tmux window gets the tmux server's environment, not ours, so
 		// the tool directory has to be passed explicitly (tmux 3.0+).
 		argv = append(argv, "-e", envKey+"="+envVal)
@@ -245,26 +319,131 @@ func (l *Launcher) build(dir, bin string, args []string, envKey, envVal string) 
 	return core.Launch{Cmd: exec.Command(tmux, argv...), Detached: true}, nil
 }
 
-// effectiveMode resolves auto and checks the tmux modes can work here.
-func (l *Launcher) effectiveMode() (Mode, error) {
-	inTmux := l.getenv("TMUX") != ""
-	switch l.mode {
-	case ModeAuto:
-		if inTmux {
-			return ModeTmuxWindow, nil
-		}
-		return ModeSuspend, nil
-	case ModeSuspend:
-		return ModeSuspend, nil
-	case ModeTmuxWindow, ModeTmuxSplit:
-		if !inTmux {
-			return "", fmt.Errorf("%w: mode %q only works inside tmux ($TMUX is not set); "+
-				"change [resume] mode in the config file", ErrTmuxNotFound, l.mode)
-		}
-		return l.mode, nil
-	default:
-		return "", fmt.Errorf("%w %q: use auto, suspend, tmux-window or tmux-split", ErrBadMode, l.mode)
+type tabSpawner struct {
+	label string
+	exe   string
+	argv  func(dir, bin string, args []string, envKey, envVal string) []string
+}
+
+func (s tabSpawner) launch(dir, bin string, args []string, envKey, envVal string) core.Launch {
+	return core.Launch{
+		Cmd:      exec.Command(s.exe, s.argv(dir, bin, args, envKey, envVal)...),
+		Detached: true,
 	}
+}
+
+func (l *Launcher) detectNativeTab() (tabSpawner, bool) {
+	if l.getenv("WT_SESSION") != "" {
+		if wtExe, err := l.runner.LookPath("wt.exe"); err == nil {
+			if wslExe, err := l.runner.LookPath("wsl.exe"); err == nil {
+				distro := l.getenv("WSL_DISTRO_NAME")
+				return tabSpawner{
+					label: "Windows Terminal tab",
+					exe:   wtExe,
+					argv: func(dir, bin string, args []string, envKey, envVal string) []string {
+						argv := []string{"-w", "0", "new-tab", "--", wslExe}
+						if distro != "" {
+							argv = append(argv, "-d", distro)
+						}
+						argv = append(argv, "--cd", dir, "--exec")
+						argv = l.appendEnvCmd(argv, bin, args, envKey, envVal)
+						for i, a := range argv {
+							argv[i] = escapeWTArg(a)
+						}
+						return argv
+					},
+				}, true
+			}
+		}
+	}
+
+	if l.getenv("WEZTERM_PANE") != "" {
+		if wezExe, err := l.runner.LookPath("wezterm"); err == nil {
+			return tabSpawner{
+				label: "WezTerm tab",
+				exe:   wezExe,
+				argv: func(dir, bin string, args []string, envKey, envVal string) []string {
+					return l.appendEnvCmd([]string{"cli", "spawn", "--cwd", dir, "--"}, bin, args, envKey, envVal)
+				},
+			}, true
+		}
+	}
+
+	if l.getenv("KITTY_LISTEN_ON") != "" {
+		if kittyExe, err := l.runner.LookPath("kitty"); err == nil {
+			return tabSpawner{
+				label: "Kitty tab",
+				exe:   kittyExe,
+				argv: func(dir, bin string, args []string, envKey, envVal string) []string {
+					argv := []string{"@", "launch", "--type=tab", "--cwd=" + dir}
+					if envKey != "" && envVal != "" {
+						argv = append(argv, "--env", envKey+"="+envVal)
+					}
+					argv = append(argv, bin)
+					return append(argv, args...)
+				},
+			}, true
+		}
+	}
+
+	if l.getenv("DISPLAY") != "" || l.getenv("WAYLAND_DISPLAY") != "" {
+		guiTerminals := []struct {
+			bin    string
+			label  string
+			prefix func(dir string) []string
+		}{
+			{
+				bin:    "gnome-terminal",
+				label:  "gnome-terminal tab",
+				prefix: func(dir string) []string { return []string{"--tab", "--working-directory=" + dir, "--"} },
+			},
+			{
+				bin:    "konsole",
+				label:  "konsole tab",
+				prefix: func(dir string) []string { return []string{"--new-tab", "--workdir", dir, "-e"} },
+			},
+			{
+				bin:    "xfce4-terminal",
+				label:  "xfce4-terminal tab",
+				prefix: func(dir string) []string { return []string{"--tab", "--working-directory=" + dir, "-x"} },
+			},
+		}
+		for _, gt := range guiTerminals {
+			if exe, err := l.runner.LookPath(gt.bin); err == nil {
+				prefix := gt.prefix
+				return tabSpawner{
+					label: gt.label,
+					exe:   exe,
+					argv: func(dir, bin string, args []string, envKey, envVal string) []string {
+						return l.appendEnvCmd(prefix(dir), bin, args, envKey, envVal)
+					},
+				}, true
+			}
+		}
+	}
+
+	return tabSpawner{}, false
+}
+
+func (l *Launcher) appendEnvCmd(argv []string, bin string, args []string, envKey, envVal string) []string {
+	if envKey != "" && envVal != "" {
+		argv = append(argv, l.findEnv(), envKey+"="+envVal)
+	}
+	argv = append(argv, bin)
+	return append(argv, args...)
+}
+
+func (l *Launcher) findEnv() string {
+	if p, err := l.runner.LookPath("env"); err == nil {
+		return p
+	}
+	return "/usr/bin/env"
+}
+
+// escapeWTArg escapes semicolons because Windows Terminal splits unescaped
+// ";" arguments into separate subcommands.
+func escapeWTArg(s string) string {
+	return strings.ReplaceAll(s, ";", `\;`)
 }
 
 // findClaude resolves the claude binary to an absolute path, so the command

@@ -23,20 +23,22 @@ type transcriptView struct {
 	w, h    int
 	visible bool
 
-	id      string
-	sess    core.Session // the latest snapshot of the open session
-	entries []core.Entry
-	loaded  bool
-	loadErr error
-	loading bool // a load is in flight
-	dirty   bool // entries changed while loading or hidden
-	gen     int  // counts opens, so a late load for another session is dropped
+	id            string
+	titleOverride string       // custom header/tab title (e.g. for subagent transcripts)
+	sess          core.Session // the latest snapshot of the open session
+	entries       []core.Entry
+	loaded        bool
+	loadErr       error
+	loading       bool // a load is in flight
+	dirty         bool // entries changed while loading or hidden
+	gen           int  // counts opens, so a late load for another session is dropped
 
-	items   []titem
-	pending map[string]int // tool_use id → item, until its result arrives
-	starts  []int          // starts[i] is item i's first line; the last is the total
-	renderW int            // the width items were rendered at
-	renders int            // items rendered so far, for tests
+	items       []titem
+	pending     map[string]int // tool_use id → item, until its result arrives
+	starts      []int          // starts[i] is item i's first line; the last is the total
+	renderW     int            // the width items were rendered at
+	renderComfy bool           // whether items were rendered with comfortable density
+	renders     int            // items rendered so far, for tests
 
 	offset int  // first line on screen
 	follow bool // keep the newest line on screen
@@ -113,6 +115,21 @@ func (t *transcriptView) Hints() []key.Binding {
 	return append(hints, k.Back)
 }
 
+// yankText returns the text of the currently selected item (or empty if none).
+func (t *transcriptView) yankText() string {
+	if t.sel >= 0 && t.sel < len(t.items) {
+		it := t.items[t.sel]
+		e := t.entries[it.entry]
+		if e.Text != "" {
+			if it.expanded && it.result >= 0 && t.entries[it.result].Text != "" {
+				return e.Text + "\n" + t.entries[it.result].Text
+			}
+			return e.Text
+		}
+	}
+	return ""
+}
+
 func (t *transcriptView) bodyH() int { return max(t.h-1, 0) }
 
 func (t *transcriptView) total() int {
@@ -126,8 +143,6 @@ func (t *transcriptView) maxOffset() int { return max(t.total()-t.bodyH(), 0) }
 
 func (t *transcriptView) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
-	case openMsg:
-		return t.open(msg.id)
 	case transcriptMsg:
 		if msg.gen != t.gen {
 			return nil
@@ -273,6 +288,10 @@ func (t *transcriptView) add(i int) {
 
 func (t *transcriptView) textW() int { return max(t.w-gutter-1, 8) }
 
+func (t *transcriptView) isComfy() bool {
+	return t.env.st.typo.Density == "comfortable" && t.w >= 40 && t.h >= 12
+}
+
 // relayout renders stale items and recomputes line positions, keeping the
 // line at the top of the screen in place unless following.
 func (t *transcriptView) relayout() {
@@ -283,8 +302,10 @@ func (t *transcriptView) relayout() {
 	if anchor >= 0 {
 		within = t.offset - t.starts[anchor]
 	}
-	if w := t.textW(); w != t.renderW {
+	comfy := t.isComfy()
+	if w := t.textW(); w != t.renderW || comfy != t.renderComfy {
 		t.renderW = w
+		t.renderComfy = comfy
 		for i := range t.items {
 			t.items[i].lines = nil
 		}
@@ -325,7 +346,7 @@ func (t *transcriptView) render(i int) []string {
 	it := t.items[i]
 	e := t.entries[it.entry]
 	var lines []string
-	if e.Kind == core.EntryPrompt && i > 0 {
+	if i > 0 && (e.Kind == core.EntryPrompt || t.renderComfy) {
 		lines = append(lines, "")
 	}
 	indent := func(pad string, style func(...string) string, ls []string) {
@@ -750,7 +771,10 @@ func (t *transcriptView) header() string {
 	case t.query != "":
 		left = st.accent.Render("find: ") + st.text.Render(truncate(t.query, t.w/3))
 	default:
-		title := t.sess.Title
+		title := t.titleOverride
+		if title == "" {
+			title = t.sess.Title
+		}
 		if title == "" {
 			title = "Transcript"
 		}
@@ -765,13 +789,17 @@ func (t *transcriptView) header() string {
 	} else if t.loaded && len(t.items) > 0 {
 		right = t.position()
 	}
-	left = " " + left
-	room := t.w - width(right) - 3
+	pad := " "
+	if st.typo.Density == "comfortable" && t.w >= 40 {
+		pad = "  "
+	}
+	left = pad + left
+	room := t.w - width(right) - 2 - len(pad)
 	if room < 12 {
 		right, room = "", t.w-2
 	}
 	left = truncate(left, room)
-	return left + strings.Repeat(" ", max(1, t.w-width(left)-width(right)-1)) + right
+	return left + strings.Repeat(" ", max(1, t.w-width(left)-width(right)-len(pad))) + right
 }
 
 func (t *transcriptView) position() string {

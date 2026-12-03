@@ -249,6 +249,7 @@ func parseTranscript(id, path string) (parsedTranscript, error) {
 		ToolCalls:     toolCalls,
 		Usage:         usage,
 		ContextTokens: contextTokens,
+		ContextWindow: contextWindow(lastModel),
 		CostKind:      core.CostNone,
 		Recent:        filteredRecent,
 	}

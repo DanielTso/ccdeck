@@ -6,6 +6,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+### Added
+
+- **12 built-in themes and per-pane colors** (`internal/tui/theme.go`, `internal/config/config.go`):
+  - Added 8 built-in themes alongside `ember`, `tidepool`, `paper`, and `contrast`: `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte` (light), `gruvbox-dark`, `dracula`, `nord`, `rose-pine`, and `solarized-light` (light).
+  - Added `pane_1`..`pane_8` palette tokens to `[themes.<name>]` inheritance and `[layout]` per-pane controls (`pane_color_mode` across `palette`, `by-source`, `by-project`, `uniform`; `pane_colors`; and `[layout.panes.<slot>]` `border`, `title`, and `badge` overrides for `list`, `preview`, `usage_summary`, `usage_models`, and `live_1`..`live_16`).
+- **Typography presets and built-in Markdown reader** (`internal/tui/typography.go`, `internal/tui/markdown.go`, `internal/tui/doc_tab.go`):
+  - Added `[typography]` configuration (`glyphs`: `unicode`, `nerd`, `ascii`; `borders`: `rounded`, `sharp`, `thick`, `minimal`; `density`: `compact`, `comfortable`; `tab_style`: `pill`, `underline`, `bracket`; `italic`; `markdown`).
+  - Added built-in Markdown rendering in transcripts (headings, bold, italic, inline code, blockquotes, lists, and fenced code blocks) and the `M` binding in `1 Sessions` to open referenced `.md` files in a scrollable, searchable Markdown tab (`/`, `n`/`N`).
+- **Interactive layout controls, Settings overlay, and OSC 52 yank** (`internal/tui/settings_overlay.go`, `internal/config/save.go`, `internal/tui/sessions.go`, `internal/tui/live.go`, `internal/tui/app.go`):
+  - Pressing `,` opens the **Settings** overlay with live preview and `s` to atomically save preferences (`theme`, `[layout]`, `[typography]`, `[status_line]`) to `$XDG_CONFIG_HOME/ccdeck/config.toml` (`0600`).
+  - Added `1 Sessions` controls (`P` preview toggle, `{`/`}` split resize, `A` subagent transcript tab, `M` referenced `.md` tab) and `2 Live` controls (`L` layout cycle across `auto`, `grid`, `columns`, `rows`, `main-side`; `m` pin/unpin; `<`/`>` pane swap; `{`/`}` `main-side` split resize).
+  - Added `y` anywhere to copy the selected session's resume command (`claude --resume` / `agy --resume`), focused transcript entry, or active Markdown file path via OSC 52 clipboard.
+- **Live OS process-tree resource status line** (`internal/tui/statusline_bar.go`, `internal/claude/resources*.go`, `internal/agy/resources*.go`, `internal/core/core.go`):
+  - Added read-only OS process-tree sampling (`core.Resources` via Linux `/proc` and macOS `ps`) for CPU %, RSS memory, and process count across live `claude` and `agy` process trees, plus rolling 5-minute token burn rate (`tok/m`) and max context %.
+  - Added the `[status_line]` config table (`enabled`, `show_resources`, `show_burn_rate`, `show_self_mem`), `B` live toggle, bottom status bar, and per-pane CPU/RSS indicators in `2 Live`.
+- **Non-destructive multi-tab bar and native terminal tab launching** (`internal/tui/app.go`, `internal/launch/launch.go`):
+  - Added up to 6 persistent transcript and Markdown tabs (`o` or double-clicking a session/pane, `A` for subagents, `M` for `.md` files; `4`..`9` to jump, `[`/`]` to cycle, `ctrl+w`/`X` or clicking `×` to close, clickable header tabs).
+  - Added `[resume] mode = "tab"` and upgraded `"auto"` to launch sessions in a detached `tmux` window or native terminal tab (`wt.exe` + `wsl.exe` on Windows Terminal/WSL, `WezTerm`, `Kitty`, `gnome-terminal`, `konsole`, `xfce4-terminal`) using direct argument vectors without shell interpolation before falling back to `suspend`.
+- **CLI and Antigravity CLI (`agy`) parity** (`cmd/show.go`, `cmd/completion.go`, `cmd/doctor.go`, `internal/agy/proc_darwin.go`, `internal/agy/models.go`):
+  - Added `ccdeck show <id> --markdown`, explicit `[bash|zsh|fish|powershell]` argument handling in `ccdeck completion`, and `tab launcher` reporting in `ccdeck doctor`.
+  - Added macOS (`darwin`) live `agy` process detection via `ps` and a built-in Gemini/Claude context-window prefix catalog in `internal/agy`.
+
+### Changed
+
+- `Launcher.New` (`n` in `1 Sessions`) now falls back to `agy` when `claude` is not installed on `PATH`.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

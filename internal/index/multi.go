@@ -129,15 +129,29 @@ func (m *MultiStore) Session(id string) (core.Session, bool) {
 	return core.Session{}, false
 }
 
-// Entries routes to the first child store that knows id, or returns
-// ErrUnknownSession when none does.
+// Entries routes to the first child store that knows id (either as a
+// top-level session or as a subagent transcript), or returns ErrUnknownSession
+// when none does.
 func (m *MultiStore) Entries(id string, limit int) ([]core.Entry, error) {
 	for _, st := range m.stores {
 		if _, ok := st.Session(id); ok {
 			return st.Entries(id, limit)
 		}
 	}
+	for _, st := range m.stores {
+		ents, err := st.Entries(id, limit)
+		if err == nil {
+			return ents, nil
+		}
+		if !isUnknownSessionErr(err) {
+			return nil, err
+		}
+	}
 	return nil, fmt.Errorf("%w: %s", ErrUnknownSession, id)
+}
+
+func isUnknownSessionErr(err error) bool {
+	return errors.Is(err, ErrUnknownSession) || strings.Contains(err.Error(), "unknown session")
 }
 
 // SearchPrompts merges prompt hits across child stores, sorted newest first

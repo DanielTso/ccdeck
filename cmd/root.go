@@ -41,7 +41,8 @@ the live ones, and hands the terminal to claude or agy when you want to resume o
 	flags.String("theme", "", "colour theme, overriding the config file")
 	flags.Bool("demo", false, "use synthetic demo data instead of reading the Claude directory")
 
-	root.AddCommand(newListCmd(), newShowCmd(), newDoctorCmd(), newStatuslineCmd(), newVersionCmd(), newUpdateCmd())
+	root.CompletionOptions.DisableDefaultCmd = true
+	root.AddCommand(newListCmd(), newShowCmd(), newDoctorCmd(), newStatuslineCmd(), newVersionCmd(), newUpdateCmd(), newCompletionCmd())
 	return root
 }
 
@@ -78,7 +79,7 @@ func runDashboard(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	m, err := tui.New(tuiOptions(cfg.Config, s.theme, st, newLauncher(cfg.Config, s)))
+	m, err := tui.New(tuiOptionsWithSave(cfg, s.theme, st, newLauncher(cfg.Config, s)))
 	err = optionSource(err, cfg, s.theme)
 	if err == nil {
 		_, err = tea.NewProgram(m, tea.WithContext(cmd.Context())).Run()

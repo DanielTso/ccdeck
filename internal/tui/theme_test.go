@@ -183,3 +183,73 @@ func TestStartsOnThemeWithCustomBase(t *testing.T) {
 		t.Fatalf("theme = %s dark=%v, want child on the paper base", got.name, got.dark)
 	}
 }
+
+func TestTwelveBuiltinsAndPanePalettes(t *testing.T) {
+	names := BuiltinThemes()
+	if len(names) != 12 {
+		t.Fatalf("BuiltinThemes() has %d themes, want 12: %v", len(names), names)
+	}
+	wantFirst := []string{"ember", "tidepool", "paper", "contrast"}
+	for i, w := range wantFirst {
+		if names[i] != w {
+			t.Errorf("BuiltinThemes()[%d] = %q, want %q", i, names[i], w)
+		}
+	}
+	wantAll := map[string]bool{
+		"ember":            true,
+		"tidepool":         true,
+		"paper":            false,
+		"contrast":         true,
+		"tokyo-night":      true,
+		"catppuccin-mocha": true,
+		"gruvbox-dark":     true,
+		"dracula":          true,
+		"nord":             true,
+		"rose-pine":        true,
+		"catppuccin-latte": false,
+		"solarized-light":  false,
+	}
+	for name, wantDark := range wantAll {
+		th, ok := builtin(name)
+		if !ok {
+			t.Errorf("missing built-in theme %q", name)
+			continue
+		}
+		if th.dark != wantDark {
+			t.Errorf("%s dark = %v, want %v", name, th.dark, wantDark)
+		}
+		seen := make(map[string]bool, len(th.panePalette))
+		for i, c := range th.panePalette {
+			if c == nil {
+				t.Errorf("%s: panePalette[%d] is nil", name, i)
+				continue
+			}
+			r, g, b, _ := c.RGBA()
+			hex := fmt.Sprintf("%04x%04x%04x", r, g, b)
+			if seen[hex] {
+				t.Errorf("%s: duplicate panePalette colour %s at index %d", name, hex, i)
+			}
+			seen[hex] = true
+		}
+	}
+}
+
+func TestCustomThemePaneTokens(t *testing.T) {
+	all, err := resolveThemes(map[string]ThemeSpec{
+		"parent": {Base: "tokyo-night", Colors: map[string]string{"pane_1": "#112233", "pane_8": "202"}},
+		"child":  {Base: "parent", Colors: map[string]string{"pane_2": "#445566"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := themeByName(t, all, "child")
+	if got, want := colorOf(t, child, "pane_1"), rgbOf(t, "#112233"); got != want {
+		t.Errorf("child pane_1 = %s, want %s", got, want)
+	}
+	if got, want := colorOf(t, child, "pane_2"), rgbOf(t, "#445566"); got != want {
+		t.Errorf("child pane_2 = %s, want %s", got, want)
+	}
+	if got, want := colorOf(t, child, "pane_8"), rgbOf(t, "202"); got != want {
+		t.Errorf("child pane_8 = %s, want %s", got, want)
+	}
+}
