@@ -6,6 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
+### Added
+
+- Antigravity CLI (`agy`) session support (`internal/agy`, `--agy-dir`, `$ANTIGRAVITY_CLI_DIR`, default `~/.gemini/antigravity-cli`):
+  - Read-only discovery and live `fsnotify` watching (with polling fallback) of `brain/<id>/.system_generated/logs/transcript.jsonl` and `.system_generated/subagents/*.json`.
+  - Extracts prompts (`<USER_REQUEST>`), models, per-model token usage, `ContextTokens`, tool calls/results, `workspaceUris` project directories, and folds subagents into parent sessions.
+  - `MultiStore` (`internal/index/multi.go`) merges Claude Code and Antigravity CLI sessions seamlessly across `ccdeck`, `list`, `show`, prompt search, and daily usage rollups while tolerating either default directory missing.
+  - `[resume] agy` config option and `agy --resume <id>` launch support (suspend, `tmux-window`, `tmux-split`).
+  - `Source` field on `core.Session`, `agy` diagnostics in `ccdeck doctor`, `source` + `agy` entry labels in `ccdeck show`, and a subtle source indicator in the TUI preview pane.
+
+### Changed
+
+- Hardened and simplified `internal/index`, `internal/claude`, `internal/meter`, `cmd/statusline`, `internal/config`, and `internal/tui` (atomic per-file `syncFile`, unified `Store.reconcile`, pre-open `Lstat` regular-file and bounded-read guards, `livePane` consolidation, and strict `config` `[prices]` validation).
+
 ## [0.1.4] - 2026-12-02
 
 ### Fixed
