@@ -6,6 +6,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-06
+
+### Added
+
+- **Automated package-boundary test** (`arch_test.go`): Enforces all `internal/` import boundaries in `go test ./...`, including a planted-violation check and verification against unregistered `internal/` packages.
+- **macOS tmux Focus parent-PID lookup** (`internal/launch/proc_darwin.go`, `internal/launch/proc_linux.go`, `internal/launch/proc_other.go`): Enables focusing live `claude` and `agy` child processes inside tmux panes on macOS via direct-argv `ps`, alongside Linux `/proc`.
+- **Recorded VHS demo** (`docs/demo.tape`, `docs/demo.gif`) embedded in `README.md`.
+- **Demo subagent transcripts** (`internal/demo/`): Pressing `A` in `ccdeck --demo` now opens realistic subagent conversation transcripts instead of returning an unknown-session error.
+
+### Fixed
+
+- **Pre-open regular-file and bounded-read hardening** (`internal/claude/`, `internal/index/`, `internal/meter/`, `internal/config/`, `internal/agy/`, `internal/procres/`):
+  - Added pre-open `os.Lstat`, post-open `f.Stat` with `os.SameFile`, and regular-file checks across `claude.OpenRegular`, `claude.ReadFileBounded`, `claude.ReadRegistry`, `claude.Tailer`, `claude.procChecker`, `index` cache/session/history/watch loaders, `meter.Read`, `agy.openRegular`, and `procres` Linux `/proc` reads to prevent FIFO open hangs and symlink escapes.
+  - Bounded `claude.Tailer` and `claude.RestoreAccumulator` line reads (`16 MiB` max line) and `index.loadCache` (`64 MiB`) and `config.Load` (`1 MiB`, allowing regular symlinked dotfiles while rejecting FIFOs and special files).
+- **TUI crash panics and Markdown path confinement** (`internal/tui/`):
+  - Fixed panics in `usageView.sessionTable` on short terminals (`h < 5`), `sessionsView.renderPreview` on narrow tall terminals (`w <= 2`), and `transcriptView` `reveal`/`toggle` when `t.w <= 0`.
+  - Confined relative `.md` links in `extractMarkdownPaths` inside `projectDir` across `..` traversal and intermediate directory symlinks.
+  - Fixed wide CJK/Unicode overflow in `truncateLeft`, blank `Theme` label on `autoTheme` and stale scroll offsets in the Settings overlay, active open-tab hiding on narrow headers, unsanitized session/entry metadata fields, right/middle-click handling, debounce cache-hit reloads, and tiny-height screen clipping.
+- **Process CPU sampling and watcher reliability** (`internal/procres/`, `internal/agy/`, `internal/index/`):
+  - Keyed Linux process-tree CPU baselines by `(pid, startTime)` so exiting busy child processes no longer zero out surviving CPU% and PID reuse resets stale baselines; excluded macOS zombie processes from `ProcCount`.
+  - Split `internal/agy/watch.go` out of `store.go`, stopped redundant per-scan `addWatches()` calls and recursive watches on non-transcript artifact subtrees, re-added watches on `fsnotify.ErrEventOverflow`, retained cached sessions across transient read errors, and emitted `EntriesChanged` for subagent transcripts.
+  - Rejected corrupted `index` cache entries with `Offset <= 0` or `FP == 0`, triggered sweeps on deleted/renamed project directories, and re-watched recreated `meterDir` inodes.
+- **CLI, installer, and demo determinism** (`cmd/`, `install.sh`, `internal/demo/`):
+  - Fixed `install.sh` signal traps so `SIGINT` and `SIGTERM` clean up the temp directory and terminate with the signal instead of continuing execution.
+  - Serialized `SaveSettings` read-modify-write in `cmd/app.go` with a mutex, fixed `ccdeck statusline` narrow model-only truncation, prevented `ccdeck update` from downgrading newer SemVer or `git describe` ahead-of-tag builds unless `--version` is passed, made `shortID` rune-safe for multi-byte UTF-8 IDs, allowed `ccdeck doctor` to finish both Claude and Antigravity sections when `HOME` is unset, and sorted usage map keys in `internal/demo` for deterministic cost summation.
+
+### Changed
+
+- Updated CI (`.github/workflows/ci.yml`) and `Makefile` to run `go test -count=1 -race -cover ./...` plus Linux, macOS (`GOOS=darwin`), and FreeBSD (`GOOS=freebsd`) builds.
+- Synced `docs/ARCHITECTURE.md`, `docs/PROJECT_BRIEF.md`, `README.md`, `internal/config/example.go`, and `cmd/root.go` with current package structure, keybindings, and platform support.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

@@ -16,7 +16,9 @@ on and to get back into a session.
 
 ## What it looks like
 
-These captures come from `ccdeck --demo`, which runs on invented data, including the figures of the opt-in
+![ccdeck demo](docs/demo.gif)
+
+Recorded from `ccdeck --demo` with [VHS](https://github.com/charmbracelet/vhs) (`vhs docs/demo.tape`). The plain-text captures below also come from `ccdeck --demo`, which runs on invented data, including the figures of the opt-in
 [status-line meter](#status-line-meter-opt-in): the rate-limit badge in the top bar and Claude Code's own context
 and cost in the preview. Colours are not shown; every status also has its own glyph and word (`●` busy, `○` idle,
 `◆` waiting, `?` unknown, `·` ended).
@@ -280,7 +282,7 @@ Flags that every command accepts, except `statusline`, which takes none of them 
 
 ### `ccdeck list`
 
-Prints sessions, most recently active first, as a table. `--live` keeps only sessions a running process owns (including active Antigravity CLI `agy` sessions on Linux);
+Prints sessions, most recently active first, as a table. `--live` keeps only sessions a running process owns (including active Antigravity CLI `agy` sessions on Linux and macOS);
 `--json` prints the sessions as a JSON array instead (the fields of `core.Session`: `id`, `source` (`"claude"` or
 `"agy"`), `title`, `projectDir`, `model`, `usage`, `contextTokens`, `contextWindow`, `costUSD`, `costKind` (`none`,
 `estimated`, `reported` or `claude`), `live`, `meter` (the status-line report, when there is one), and so on).
@@ -385,7 +387,7 @@ show_self_mem = false
 
 [resume]
 # How a session is opened: auto, tab, suspend, tmux-window or tmux-split.
-# auto uses a new tmux window inside tmux and suspends ccdeck otherwise.
+# auto uses a new tmux window inside tmux, a native terminal tab when detected, and suspends ccdeck otherwise.
 mode = "auto"
 # The claude binary: a name looked up on PATH, or a full path.
 claude = "claude"
@@ -541,7 +543,7 @@ to fork once it has ended. **Focus** works inside tmux only: ccdeck asks tmux fo
 process tree contains the session's process, and switches the client to that session, window and pane. It works
 whatever the resume mode. When it cannot find the pane (you are not in tmux, or the session runs in a terminal
 tmux does not know), the status line says the session is already running, as which process, and that it cannot be
-reached from here. Focus reads `/proc`, so it is Linux-only.
+reached from here. Focus reads `/proc` on Linux and `ps` on macOS.
 
 Resume, fork and new fail with a message in the status line, and nothing is started, when the session's project
 directory no longer exists, when neither `claude` nor `agy` is found, or when a tmux or tab mode is configured without a supported environment. In

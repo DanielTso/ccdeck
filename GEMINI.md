@@ -10,6 +10,8 @@
 
 ## Package Boundaries
 
+Enforced automatically by `arch_test.go` during `go test ./...`:
+
 - `internal/core/`: Frozen shared contract (`Session`, `Entry`, `Store`, `Launcher`). Imports stdlib only.
 - `internal/tui/`: Imports `internal/core` only — never `claude`, `agy`, `index`, `procres`, `config`, `launch`, or `meter`. Includes multi-tab session/doc management (`app.go`, `tabs.go`, `doc_tab.go`), Markdown rendering (`markdown.go`), typography presets (`typography.go`), live resource status bar (`statusline_bar.go`), and interactive settings overlay (`settings_overlay.go`).
 - `internal/procres/`: Shared read-only OS process-tree resource sampler (Linux `/proc` + macOS `ps`, `500ms` cached snapshot + `250ms` min CPU window). Imports stdlib + `internal/core` only.
@@ -28,6 +30,8 @@ go vet ./...
 golangci-lint run ./...
 go test -count=1 -race -cover ./...
 go build -o ./bin/ccdeck .
+GOOS=darwin go build ./...
+GOOS=freebsd go build ./...
 ```
 
 ## Git & Release Conventions

@@ -69,12 +69,16 @@ cmd/                 cobra commands: root (the TUI), list, show (--json / --mark
                      doctor, statusline, update, version, completion
 internal/core/       FROZEN contract: Session (with Source, Meter, Live.Resources),
                      Entry, Store, Launcher. Stdlib only.
-internal/claude/     parsers and OS process-tree resource sampler (resources*.go)
-                     for everything under ~/.claude. No UI imports.
+internal/procres/    shared read-only OS process-tree resource sampler
+                     (sampler.go, sampler_linux.go, sampler_darwin.go,
+                     sampler_other.go). Imports stdlib and core only.
+internal/claude/     parsers and resource adapter (resources.go, delegating to
+                     procres) for everything under ~/.claude. No UI imports.
 internal/agy/        independent read-only parser, watcher, context-window catalog
-                     (models.go), OS process/resource samplers (proc_*.go,
-                     resources*.go), and core.Store over ~/.gemini/antigravity-cli.
-                     Imports core and fsnotify only.
+                     (models.go), OS process detector (proc_*.go), resource
+                     adapter (resources.go, delegating to procres), and
+                     core.Store over ~/.gemini/antigravity-cli.
+                     Imports core, procres, and fsnotify only.
 internal/meter/      status-line meter: input decoding, state files. Imports core only.
 internal/index/      Claude Code core.Store (scan, cache, watch, live updates)
                      plus ReadyStore and MultiStore (multi.go).
@@ -87,15 +91,16 @@ internal/tui/        Bubble Tea v2 application (app.go, doc_tab.go, markdown.go,
                      typography.go, statusline_bar.go, settings_overlay.go, …)
 ```
 
-Dependency direction, strictly: `core` ← `claude` ← `index`; `core` ← `agy`;
-`core` ← `meter` ← `index`; `core` ← `demo`; `core` ← `launch`; `core` ← `tui`;
-`config` imports nothing internal; `cmd` wires them together, imports `meter`
-itself to write reports, and combines `index` and `agy` via `index.NewMulti`
-when both directories are available. `claude` and `agy` never import each
-other, and `tui` must not import `claude`, `agy`, `index`, `config`, `launch` or
-`meter`: it receives a `core.Store`, a `core.Launcher` and a plain `tui.Options`
-value. This is what lets the packages be built in parallel and tested with
-fakes.
+Dependency direction, strictly: `core` ← `procres`; `core`, `procres` ← `claude` ← `index`;
+`core`, `procres` ← `agy`; `core` ← `meter` ← `index`; `core` ← `demo`;
+`core` ← `launch`; `core` ← `tui`; `config` imports nothing internal; `cmd`
+wires them together, imports `meter` itself to write reports, and combines
+`index` and `agy` via `index.NewMulti` when both directories are available.
+`claude` and `agy` never import each other, and `tui` must not import `claude`,
+`agy`, `index`, `procres`, `config`, `launch` or `meter`: it receives a
+`core.Store`, a `core.Launcher` and a plain `tui.Options` value. These
+boundaries are enforced by `arch_test.go` and let the packages be built in
+parallel and tested with fakes.
 
 `internal/core/core.go` is already written. Read it first. Do not change it; if
 you believe it is wrong, say so in your report instead. Its types carry `json`
@@ -338,10 +343,9 @@ watching. Roughly:
   (`ContextAt`), which the meter's override rule compares against.
 - `Conversation` — the other `Sink`: lines into `[]core.Entry`.
 - `ReadRegistry` — registry files → live info, with the liveness check.
-- `SystemResourceSampler` (`resources.go`, `resources_linux.go`,
-  `resources_darwin.go`, `resources_other.go`) — read-only OS process-tree
-  sampler (`core.Resources`: CPU %, RSS bytes, process count) reading `/proc` on
-  Linux and `ps` on macOS.
+- `SystemResourceSampler` (`resources.go`, delegating to `internal/procres`) —
+  read-only OS process-tree sampler (`core.Resources`: CPU %, RSS bytes,
+  process count) reading `/proc` on Linux and `ps` on macOS.
 - `ReadHistory`, `ReadCatalog` (`Window` ignores a tier suffix), and
   `ReadPrices(configFile) (Prices, Thresholds, error)`: tier rates under
   suffixed keys, and the long-prompt thresholds.
@@ -405,10 +409,9 @@ directory.
 Independent read-only `core.Store` + `Ready()` implementation over
 `~/.gemini/antigravity-cli` (`paths.go`, `parse.go`, `wire.go`, `store.go`,
 `events.go`, `days.go`, `models.go`, `proc.go`, `proc_linux.go`,
-`proc_darwin.go`, `proc_other.go`, `resources.go`, `resources_linux.go`,
-`resources_darwin.go`, `resources_other.go`). Imports only the standard
-library, `fsnotify`, and `internal/core`; it never imports `internal/claude` or
-`internal/index`.
+`proc_darwin.go`, `proc_other.go`, `resources.go`). Imports only the standard
+library, `fsnotify`, `internal/core`, and `internal/procres`; it never imports
+`internal/claude` or `internal/index`.
 
 - **Start-up and caching:** scans `brain/` transcripts (reusing in-memory parsed
   state when path, size and mtime match) and subagent metadata, resolves and
@@ -420,9 +423,8 @@ library, `fsnotify`, and `internal/core`; it never imports `internal/claude` or
   `.system_generated/subagents` directories (50 ms debounce), backed by a
   2-second polling fallback that also refreshes Linux/macOS `agy` process
   liveness (`proc_linux.go`, `proc_darwin.go`), OS process-tree CPU/RSS metrics
-  (`resources_linux.go`, `resources_darwin.go`), and `busy`/`idle`/`ended`
-  transitions. `events.go` delivers buffered, coalesced, non-blocking
-  `core.Event` updates.
+  (`internal/procres`), and `busy`/`idle`/`ended` transitions. `events.go`
+  delivers buffered, coalesced, non-blocking `core.Event` updates.
 - **Entries & Daily:** `Entries` parses the transcript on demand; `Daily`
   aggregates 15-minute local-day usage buckets (`days.go`); `Limits` returns
   `nil, time.Time{}`.
