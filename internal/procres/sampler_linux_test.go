@@ -4,6 +4,7 @@ package procres
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -13,13 +14,18 @@ import (
 
 func writeFakeStat(t *testing.T, procDir string, pid, ppid int, comm string, state byte, utime, stime uint64, rssPages int64) {
 	t.Helper()
+	writeFakeStatWithStart(t, procDir, pid, ppid, comm, state, utime, stime, 100, rssPages)
+}
+
+func writeFakeStatWithStart(t *testing.T, procDir string, pid, ppid int, comm string, state byte, utime, stime, startTime uint64, rssPages int64) {
+	t.Helper()
 	dir := filepath.Join(procDir, fmt.Sprintf("%d", pid))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Fields: 1:pid 2:(comm) 3:state 4:ppid 5..13:0 14:utime 15:stime 16..23:0 24:rss
-	stat := fmt.Sprintf("%d (%s) %c %d 1 1 0 -1 0 0 0 0 0 %d %d 0 0 20 0 1 0 100 0 %d\n",
-		pid, comm, state, ppid, utime, stime, rssPages)
+	// Fields: 1:pid 2:(comm) 3:state 4:ppid 5..13:0 14:utime 15:stime 16..21:0 22:starttime 23:0 24:rss
+	stat := fmt.Sprintf("%d (%s) %c %d 1 1 0 -1 0 0 0 0 0 %d %d 0 0 20 0 1 0 %d 0 %d\n",
+		pid, comm, state, ppid, utime, stime, startTime, rssPages)
 	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +201,7 @@ func TestLinuxSamplerMinCPUWindow(t *testing.T) {
 		t.Fatalf("r2 = %+v, want CPU=50", r2)
 	}
 	baselineAt := s.prev[100].at
-	baselineTicks := s.prev[100].ticks
+	baselineNodes := maps.Clone(s.prev[100].nodes)
 
 	// Back-to-back sample 50ms later (< 250ms) with +20 ticks: must keep the
 	// previous baseline intact and reuse lastCPUPct (50%), not spike to 400%.
@@ -205,9 +211,9 @@ func TestLinuxSamplerMinCPUWindow(t *testing.T) {
 	if r3 == nil || math.Abs(r3.CPUPercent-50.0) > 1e-6 {
 		t.Fatalf("r3 = %+v, want reused CPU=50", r3)
 	}
-	if !s.prev[100].at.Equal(baselineAt) || s.prev[100].ticks != baselineTicks {
-		t.Fatalf("baseline mutated inside minCPUWindow: got (%v, %d), want (%v, %d)",
-			s.prev[100].at, s.prev[100].ticks, baselineAt, baselineTicks)
+	if !s.prev[100].at.Equal(baselineAt) || !maps.Equal(s.prev[100].nodes, baselineNodes) {
+		t.Fatalf("baseline mutated inside minCPUWindow: got (%v, %v), want (%v, %v)",
+			s.prev[100].at, s.prev[100].nodes, baselineAt, baselineNodes)
 	}
 
 	// Advance to 250ms past baselineAt (+20 ticks more => +40 ticks in 0.25s => 160%).
@@ -248,5 +254,103 @@ func TestLinuxSamplerCycleAndDepthGuard(t *testing.T) {
 	r2 := s2.Sample(1000)
 	if r2 == nil || r2.ProcCount != maxTreeDepth+1 {
 		t.Fatalf("deep chain ProcCount = %v, want %d", r2, maxTreeDepth+1)
+	}
+}
+
+func TestLinuxSamplerChildExitPreservesSurvivingCPU(t *testing.T) {
+	procDir := t.TempDir()
+
+	writeFakeStatWithStart(t, procDir, 100, 1, "claude", 'S', 100, 0, 100, 200)
+	writeFakeStatWithStart(t, procDir, 101, 100, "busy-child", 'R', 500, 0, 105, 100)
+	writeFakeStatWithStart(t, procDir, 102, 100, "worker", 'R', 200, 0, 106, 100)
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	s := newTestLinuxSampler(procDir, func() time.Time { return now })
+
+	r1 := s.Sample(100)
+	if r1 == nil || r1.ProcCount != 3 || r1.CPUPercent != 0 {
+		t.Fatalf("r1 = %+v, want ProcCount=3 CPU=0", r1)
+	}
+
+	if err := os.RemoveAll(filepath.Join(procDir, "101")); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeStatWithStart(t, procDir, 100, 1, "claude", 'S', 160, 0, 100, 200)
+	writeFakeStatWithStart(t, procDir, 102, 100, "worker", 'R', 240, 0, 106, 100)
+
+	now = now.Add(2 * time.Second)
+	r2 := s.Sample(100)
+	if r2 == nil || r2.ProcCount != 2 {
+		t.Fatalf("r2 = %+v, want ProcCount=2", r2)
+	}
+	if math.Abs(r2.CPUPercent-50.0) > 1e-6 {
+		t.Fatalf("r2.CPUPercent = %v, want 50.0", r2.CPUPercent)
+	}
+
+	writeFakeStatWithStart(t, procDir, 103, 100, "new-child", 'R', 50, 0, 110, 50)
+	writeFakeStatWithStart(t, procDir, 104, 100, "older-proc", 'S', 9000, 0, 50, 50)
+
+	now = now.Add(2 * time.Second)
+	r3 := s.Sample(100)
+	if r3 == nil || r3.ProcCount != 4 {
+		t.Fatalf("r3 = %+v, want ProcCount=4", r3)
+	}
+	if math.Abs(r3.CPUPercent-25.0) > 1e-6 {
+		t.Fatalf("r3.CPUPercent = %v, want 25.0", r3.CPUPercent)
+	}
+
+	writeFakeStatWithStart(t, procDir, 103, 100, "reused-child", 'R', 30, 0, 200, 50)
+	now = now.Add(2 * time.Second)
+	r4 := s.Sample(100)
+	if r4 == nil || math.Abs(r4.CPUPercent-15.0) > 1e-6 {
+		t.Fatalf("r4 = %+v, want CPU=15.0", r4)
+	}
+}
+
+func TestLinuxSamplerPIDReuseResetsBaseline(t *testing.T) {
+	procDir := t.TempDir()
+
+	writeFakeStatWithStart(t, procDir, 100, 1, "agy", 'S', 100, 0, 100, 200)
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	s := newTestLinuxSampler(procDir, func() time.Time { return now })
+	s.scanTTL = 0
+
+	if r1 := s.Sample(100); r1 == nil || r1.CPUPercent != 0 {
+		t.Fatalf("r1 = %+v, want CPU=0", r1)
+	}
+
+	writeFakeStatWithStart(t, procDir, 100, 1, "agy", 'S', 200, 0, 100, 200)
+	now = now.Add(2 * time.Second)
+	r2 := s.Sample(100)
+	if r2 == nil || math.Abs(r2.CPUPercent-50.0) > 1e-6 {
+		t.Fatalf("r2 = %+v, want CPU=50.0", r2)
+	}
+
+	writeFakeStatWithStart(t, procDir, 100, 1, "other", 'S', 10, 0, 2000, 100)
+	now = now.Add(50 * time.Millisecond)
+	r3 := s.Sample(100)
+	if r3 == nil || r3.CPUPercent != 0 {
+		t.Fatalf("r3 after quick PID reuse = %+v, want CPU=0", r3)
+	}
+	if s.prev[100].rootStart != 2000 {
+		t.Fatalf("prev[100].rootStart = %d, want 2000", s.prev[100].rootStart)
+	}
+
+	writeFakeStatWithStart(t, procDir, 100, 1, "third", 'S', 9999, 0, 3000, 100)
+	now = now.Add(2 * time.Second)
+	r4 := s.Sample(100)
+	if r4 == nil || r4.CPUPercent != 0 {
+		t.Fatalf("r4 after PID reuse = %+v, want CPU=0", r4)
+	}
+	if s.prev[100].rootStart != 3000 {
+		t.Fatalf("prev[100].rootStart = %d, want 3000", s.prev[100].rootStart)
+	}
+
+	writeFakeStatWithStart(t, procDir, 100, 1, "third", 'S', 10099, 0, 3000, 100)
+	now = now.Add(2 * time.Second)
+	r5 := s.Sample(100)
+	if r5 == nil || math.Abs(r5.CPUPercent-50.0) > 1e-6 {
+		t.Fatalf("r5 = %+v, want CPU=50.0", r5)
 	}
 }

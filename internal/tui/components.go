@@ -104,7 +104,16 @@ func truncateLeft(s string, w int) string {
 	if n <= w {
 		return s
 	}
-	return ansi.TruncateLeft(s, n-w+1, "…")
+	for cut := n - w + 1; cut < n; cut++ {
+		out := ansi.TruncateLeft(s, cut, "…")
+		if width(out) <= w {
+			if out == "" {
+				return "…"
+			}
+			return out
+		}
+	}
+	return "…"
 }
 
 // fit truncates or pads s to exactly w cells, left-aligned.

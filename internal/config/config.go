@@ -9,6 +9,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"math"
@@ -195,6 +196,8 @@ func DefaultPath() (string, error) {
 	return filepath.Join(home, ".config", "ccdeck", "config.toml"), nil
 }
 
+const maxConfigBytes = 1 << 20
+
 // Load reads the config file at path, or at DefaultPath when path is empty.
 // A file that does not exist yields Default() and no error. A file that does
 // exist but cannot be read or is invalid yields an error naming the file and,
@@ -207,12 +210,43 @@ func Load(path string) (Config, error) {
 		}
 		path = p
 	}
-	data, err := os.ReadFile(path)
+	sinfo, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Default(), nil
 	}
 	if err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if !sinfo.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("config: %s: not a regular file", path)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Default(), nil
+		}
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(sinfo, finfo) {
+		return Config{}, fmt.Errorf("config: %s: not a regular file", path)
+	}
+	if finfo.Size() > maxConfigBytes {
+		return Config{}, fmt.Errorf("config: %s: exceeds maximum size (%d bytes)", path, maxConfigBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if int64(len(data)) > maxConfigBytes {
+		return Config{}, fmt.Errorf("config: %s: exceeds maximum size (%d bytes)", path, maxConfigBytes)
 	}
 	return parse(data, path)
 }

@@ -186,6 +186,9 @@ func (v *sessionsView) Update(msg tea.Msg) tea.Cmd {
 			return v.filterEdit(msg)
 		}
 	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return nil
+		}
 		return v.click(msg.X, msg.Y)
 	case tea.MouseWheelMsg:
 		switch d := wheelDelta(msg); {
@@ -701,6 +704,7 @@ func (v *sessionsView) previewID() string {
 
 // previewChanged schedules loading the preview's entries unless cached.
 func (v *sessionsView) previewChanged() tea.Cmd {
+	v.loadSeq++
 	id := v.previewID()
 	if id == "" {
 		return nil
@@ -709,7 +713,6 @@ func (v *sessionsView) previewChanged() tea.Cmd {
 		v.touch(id)
 		return nil
 	}
-	v.loadSeq++
 	if v.env.previewDelay <= 0 {
 		return v.loadEntries(id)
 	}

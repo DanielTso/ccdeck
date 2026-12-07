@@ -249,6 +249,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.activeView().Update(msg)
 	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return m, nil
+		}
 		if m.help || m.settings.open {
 			return m, nil
 		}
@@ -563,6 +566,7 @@ func (m *Model) View() tea.View {
 	case m.settings.open:
 		screen = m.overlaySettings(screen)
 	}
+	screen = clip(screen, m.width, m.height)
 	v.SetContent(screen)
 	return v
 }

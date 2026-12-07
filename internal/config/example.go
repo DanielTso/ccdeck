@@ -65,7 +65,7 @@ show_self_mem = false
 
 [resume]
 # How a session is opened: auto, tab, suspend, tmux-window or tmux-split.
-# auto uses a new tmux window inside tmux and suspends ccdeck otherwise.
+# auto uses a new tmux window inside tmux, a native terminal tab when detected, and suspends ccdeck otherwise.
 mode = "auto"
 # The claude binary: a name looked up on PATH, or a full path.
 claude = "claude"

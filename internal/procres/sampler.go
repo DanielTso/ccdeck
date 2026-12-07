@@ -3,6 +3,9 @@
 package procres
 
 import (
+	"bytes"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DanielTso/ccdeck/internal/core"
@@ -23,10 +26,24 @@ type Sampler interface {
 }
 
 type procInfo struct {
-	ppid     int
-	rssBytes int64
-	ticks    uint64
-	cpuPct   float64
+	ppid      int
+	startTime uint64
+	rssBytes  int64
+	ticks     uint64
+	cpuPct    float64
+}
+
+type procKey struct {
+	pid       int
+	startTime uint64
+}
+
+type treeWalk struct {
+	rssBytes  int64
+	cpuPct    float64
+	procCount int
+	rootStart uint64
+	nodes     map[procKey]uint64
 }
 
 type procSnapshot struct {
@@ -55,9 +72,10 @@ func buildChildren(procs map[int]procInfo) map[int][]int {
 	return children
 }
 
-func walkTree(snap procSnapshot, rootPID int) (totalRSS int64, totalTicks uint64, totalCPU float64, procCount int, ok bool) {
-	if _, exists := snap.procs[rootPID]; !exists {
-		return 0, 0, 0, 0, false
+func walkTree(snap procSnapshot, rootPID int) (treeWalk, bool) {
+	root, exists := snap.procs[rootPID]
+	if !exists {
+		return treeWalk{}, false
 	}
 	type node struct {
 		pid   int
@@ -65,6 +83,10 @@ func walkTree(snap procSnapshot, rootPID int) (totalRSS int64, totalTicks uint64
 	}
 	visited := map[int]bool{rootPID: true}
 	queue := []node{{pid: rootPID, depth: 0}}
+	res := treeWalk{
+		rootStart: root.startTime,
+		nodes:     make(map[procKey]uint64),
+	}
 
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -73,10 +95,10 @@ func walkTree(snap procSnapshot, rootPID int) (totalRSS int64, totalTicks uint64
 		if !exists {
 			continue
 		}
-		totalRSS += p.rssBytes
-		totalTicks += p.ticks
-		totalCPU += p.cpuPct
-		procCount++
+		res.rssBytes += p.rssBytes
+		res.cpuPct += p.cpuPct
+		res.procCount++
+		res.nodes[procKey{pid: cur.pid, startTime: p.startTime}] = p.ticks
 		if cur.depth >= maxTreeDepth {
 			continue
 		}
@@ -88,8 +110,43 @@ func walkTree(snap procSnapshot, rootPID int) (totalRSS int64, totalTicks uint64
 			queue = append(queue, node{pid: childPID, depth: cur.depth + 1})
 		}
 	}
-	if procCount == 0 {
-		return 0, 0, 0, 0, false
+	if res.procCount == 0 {
+		return treeWalk{}, false
 	}
-	return totalRSS, totalTicks, totalCPU, procCount, true
+	return res, true
+}
+
+func parseDarwinPSOutput(out []byte) map[int]procInfo {
+	procs := make(map[int]procInfo)
+	for _, line := range bytes.Split(out, []byte{'\n'}) {
+		fields := strings.Fields(string(line))
+		if len(fields) < 5 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		ppid, err := strconv.Atoi(fields[1])
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(fields[2], "Z") {
+			continue
+		}
+		rssKB, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil {
+			continue
+		}
+		cpu, err := strconv.ParseFloat(fields[4], 64)
+		if err != nil {
+			continue
+		}
+		procs[pid] = procInfo{
+			ppid:     ppid,
+			rssBytes: max(rssKB, 0) * 1024,
+			cpuPct:   max(cpu, 0),
+		}
+	}
+	return procs
 }

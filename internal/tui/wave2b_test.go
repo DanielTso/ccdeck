@@ -228,8 +228,8 @@ func TestOpenSubagentAndMarkdownDocTabs(t *testing.T) {
 func TestSessionsPreviewToggleAndSplitResizeAndResources(t *testing.T) {
 	h := newHarness(t, 120, 35)
 	h.selectTitle("rate limiter")
-	if !strings.Contains(h.view(), "resources") || !strings.Contains(h.view(), "CPU") {
-		t.Errorf("sessions preview missing resources strip:\n%s", h.view())
+	if !strings.Contains(h.view(), "resources CPU") {
+		t.Errorf("sessions preview missing spaced resources strip:\n%s", h.view())
 	}
 	beforePW := h.sessions().layout().prevW
 	h.keys("}")

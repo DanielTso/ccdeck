@@ -42,8 +42,8 @@ func (s *Store) SearchPrompts(query string, limit int) []core.PromptHit {
 func (s *Store) reloadHistory() {
 	h := &s.hist
 	path := s.paths.HistoryFile()
-	fi, err := os.Stat(path)
-	if err != nil {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
 		h.stamp, h.hits, h.lower = fileStamp{}, nil, nil
 		return
 	}

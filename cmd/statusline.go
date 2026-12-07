@@ -298,7 +298,8 @@ func formatLine(in meter.Input, now time.Time, width int, color bool) string {
 		}
 		return strings.Join(p, " · "), strings.Join(s, " · ")
 	}
-	for _, cfg := range [][3]bool{
+	var fallback string
+	for i, cfg := range [][3]bool{
 		{true, true, true},
 		{true, true, false},
 		{true, false, false},
@@ -306,14 +307,17 @@ func formatLine(in meter.Input, now time.Time, width int, color bool) string {
 	} {
 		plain, styled := render(cfg[0], cfg[1], cfg[2])
 		if plain == "" {
-			return "ccdeck"
+			if i == 0 {
+				return "ccdeck"
+			}
+			continue
 		}
+		fallback = plain
 		if width <= 0 || ansi.StringWidth(plain) <= width {
 			return styled
 		}
 	}
-	plain, _ := render(false, false, false)
-	return ansi.Truncate(plain, width, "…")
+	return ansi.Truncate(fallback, width, "…")
 }
 
 // until is a compact duration to t: "<1m", "45m", "2h10m", "3d4h".

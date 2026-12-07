@@ -537,3 +537,155 @@ func TestUpdateCmdRegistered(t *testing.T) {
 		t.Fatal("expected error for unexpected positional argument")
 	}
 }
+
+func TestUpdaterRefusesDowngradeUnlessVersionSet(t *testing.T) {
+	newBin := "binary-v0.2.0"
+	archive := buildTestArchive(t, []tarEntry{
+		{name: "ccdeck", typeflag: tar.TypeReg, body: newBin},
+	})
+	assetName := "ccdeck_0.2.0_linux_amd64.tar.gz"
+	checksums := fmt.Sprintf("%s  %s\n", sha256Hex(archive), assetName)
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest", "/tags/v0.2.0":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.2.0",
+				Assets: []releaseAsset{
+					{Name: assetName, BrowserDownloadURL: srv.URL + "/dl/" + assetName},
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/dl/checksums.txt"},
+				},
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(archive)
+		case "/dl/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name      string
+		curVer    string
+		checkOnly bool
+	}{
+		{"newer major.minor.patch check", "v0.3.0", true},
+		{"newer major.minor.patch update", "0.3.0", false},
+		{"newer prerelease", "v0.2.1-rc.1", false},
+		{"same version with build metadata", "v0.2.0+dirty", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "ccdeck")
+			const orig = "newer-binary"
+			if err := os.WriteFile(target, []byte(orig), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			u := &updater{
+				apiBase:        srv.URL,
+				client:         tlsClient(srv),
+				currentVersion: tc.curVer,
+				goos:           "linux",
+				goarch:         "amd64",
+				execPath:       func() (string, error) { return target, nil },
+			}
+			var out bytes.Buffer
+			if err := u.run(context.Background(), &out, tc.checkOnly, ""); err != nil {
+				t.Fatalf("run failed: %v", err)
+			}
+			if !strings.Contains(out.String(), "already up to date") {
+				t.Errorf("output = %q, want already up to date", out.String())
+			}
+			got, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != orig {
+				t.Errorf("binary was overwritten: got %q, want %q", string(got), orig)
+			}
+		})
+	}
+
+	t.Run("prerelease upgrades to final release", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "ccdeck")
+		if err := os.WriteFile(target, []byte("rc-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u := &updater{
+			apiBase:        srv.URL,
+			client:         tlsClient(srv),
+			currentVersion: "v0.2.0-rc.1",
+			goos:           "linux",
+			goarch:         "amd64",
+			execPath:       func() (string, error) { return target, nil },
+		}
+		var out bytes.Buffer
+		if err := u.run(context.Background(), &out, false, ""); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != newBin {
+			t.Errorf("binary = %q, want %q", string(got), newBin)
+		}
+	})
+
+	t.Run("explicit version allows downgrade", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "ccdeck")
+		if err := os.WriteFile(target, []byte("newer-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u := &updater{
+			apiBase:        srv.URL,
+			client:         tlsClient(srv),
+			currentVersion: "v0.3.0",
+			goos:           "linux",
+			goarch:         "amd64",
+			execPath:       func() (string, error) { return target, nil },
+		}
+		var out bytes.Buffer
+		if err := u.run(context.Background(), &out, false, "v0.2.0"); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != newBin {
+			t.Errorf("binary = %q, want %q", string(got), newBin)
+		}
+	})
+
+	t.Run("git describe ahead of release does not downgrade", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "ccdeck")
+		if err := os.WriteFile(target, []byte("dev-ahead-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		u := &updater{
+			apiBase:        srv.URL,
+			client:         tlsClient(srv),
+			currentVersion: "v0.2.0-3-gabcdef1-dirty",
+			goos:           "linux",
+			goarch:         "amd64",
+			execPath:       func() (string, error) { return target, nil },
+		}
+		var out bytes.Buffer
+		if err := u.run(context.Background(), &out, false, ""); err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "already up to date") {
+			t.Errorf("output = %q, want 'already up to date'", out.String())
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "dev-ahead-binary" {
+			t.Errorf("binary was overwritten with %q", string(got))
+		}
+	})
+}

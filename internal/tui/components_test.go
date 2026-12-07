@@ -45,6 +45,20 @@ func TestTruncateByDisplayWidth(t *testing.T) {
 	if got := truncateLeft("/home/demo/src/orbit-api", 12); got != "…c/orbit-api" {
 		t.Errorf("truncateLeft = %q", got)
 	}
+	for _, s := range []string{"あいうえ", "aあb", "あa", "認証フローの改善"} {
+		for w := 0; w <= width(s)+1; w++ {
+			got := truncateLeft(s, w)
+			if gw := width(got); gw > w {
+				t.Errorf("truncateLeft(%q, %d) = %q (width %d > %d)", s, w, got, gw, w)
+			}
+			if w >= 1 && width(s) > w && !strings.HasPrefix(got, "…") {
+				t.Errorf("truncateLeft(%q, %d) = %q missing leading ellipsis", s, w, got)
+			}
+		}
+	}
+	if got := truncateLeft("あいうえ", 4); width(got) > 4 || got != "…え" {
+		t.Errorf("truncateLeft(\"あいうえ\", 4) = %q (width %d)", got, width(got))
+	}
 	if got := oneLine("a\n\tb   c\r\n"); got != "a b c" {
 		t.Errorf("oneLine = %q", got)
 	}

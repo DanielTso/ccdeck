@@ -109,7 +109,7 @@ func (s *Store) scan() {
 func (s *Store) order(files []claude.TranscriptFile) {
 	mtime := make(map[string]time.Time, len(files))
 	for _, f := range files {
-		if fi, err := os.Stat(f.Path); err == nil {
+		if fi, err := os.Lstat(f.Path); err == nil && fi.Mode().IsRegular() {
 			mtime[f.Path] = fi.ModTime()
 		}
 	}
@@ -161,10 +161,11 @@ func (s *Store) loadAll(files []claude.TranscriptFile, cache map[string]cachedFi
 
 // pending is work collected from file events for run.
 type pending struct {
-	sessions map[string]string // session id → main transcript path
-	registry bool              // the registry directory changed
-	meter    bool              // the meter directory changed
-	sweep    bool              // something was missed: rescan everything
+	sessions   map[string]string // session id → main transcript path
+	registry   bool              // the registry directory changed
+	meter      bool              // the meter directory changed
+	meterReset bool
+	sweep      bool // something was missed: rescan everything
 }
 
 // mark records work for run under pmu.
@@ -184,6 +185,12 @@ func (s *Store) process() {
 	s.pend = pending{}
 	s.pmu.Unlock()
 
+	if p.meterReset {
+		if s.w != nil && s.meterInfo != nil {
+			_ = s.w.Remove(s.meterDir)
+		}
+		s.meterInfo = nil
+	}
 	if p.sweep {
 		s.sweep()
 		return
@@ -337,7 +344,7 @@ func (s *Store) beingRewritten(r claude.Registration) bool {
 		}
 	}
 	name := s.paths.SessionRegistrationFile(r.Live.PID)
-	if _, err := os.Stat(name); err != nil {
+	if fi, err := os.Lstat(name); err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
 	return s.tn.procs.Alive(r.Live.PID, r.ProcStart)
@@ -430,7 +437,7 @@ func (s *Store) unpublish(id string) {
 // thresholds changed; a file that cannot be read keeps the old ones.
 func (s *Store) loadPrices() (thresholdsChanged bool) {
 	var st fileStamp
-	if fi, err := os.Stat(s.paths.ConfigFile); err == nil {
+	if fi, err := os.Lstat(s.paths.ConfigFile); err == nil && fi.Mode().IsRegular() {
 		st = stampOf(fi)
 	}
 	if s.prices != nil && st == s.priceStamp {

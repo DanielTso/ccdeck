@@ -76,6 +76,7 @@ type tuning struct {
 	procs         processFinder
 	resources     resourceSampler
 	now           func() time.Time
+	parse         func(id, path string) (parsedTranscript, error)
 }
 
 func defaultTuning() tuning {
@@ -88,6 +89,7 @@ func defaultTuning() tuning {
 		procs:         systemProcessFinder{},
 		resources:     newResourceSampler(),
 		now:           time.Now,
+		parse:         parseTranscript,
 	}
 }
 
@@ -113,6 +115,7 @@ type Store struct {
 	procs         processFinder
 	resources     resourceSampler
 	now           func() time.Time
+	parse         func(id, path string) (parsedTranscript, error)
 	liveWindow    time.Duration
 	busyWindow    time.Duration
 	runningWindow time.Duration
@@ -183,6 +186,9 @@ func newStore(opts Options, tn tuning) (*Store, error) {
 	if tn.now == nil {
 		tn.now = time.Now
 	}
+	if tn.parse == nil {
+		tn.parse = parseTranscript
+	}
 
 	log := opts.Logger
 	if log == nil {
@@ -208,6 +214,7 @@ func newStore(opts Options, tn tuning) (*Store, error) {
 		procs:         tn.procs,
 		resources:     tn.resources,
 		now:           tn.now,
+		parse:         tn.parse,
 		liveWindow:    tn.liveWindow,
 		busyWindow:    tn.busyWindow,
 		runningWindow: tn.runningWindow,
@@ -518,23 +525,31 @@ func (s *Store) scan(initial bool) {
 		if s.closed() {
 			return
 		}
+		prev, hasPrev := s.cache[tf.SessionID]
+		var pt parsedTranscript
+
 		fi, err := os.Stat(tf.Path)
 		if err != nil {
-			continue
-		}
-		st := stampOf(fi)
-
-		var pt parsedTranscript
-		if prev, ok := s.cache[tf.SessionID]; ok && prev.parsed.stamp == st && prev.parsed.session.Path == tf.Path {
-			pt = prev.parsed
-		} else {
-			pt, err = parseTranscript(tf.SessionID, tf.Path)
-			if err != nil {
-				s.log.Warn("agy: parse transcript", "path", tf.Path, "err", err)
+			if !hasPrev || errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			if !initial {
-				changedTranscripts[tf.SessionID] = true
+			s.log.Warn("agy: stat transcript", "path", tf.Path, "err", err)
+			pt = prev.parsed
+		} else {
+			st := stampOf(fi)
+			if hasPrev && prev.parsed.stamp == st && prev.parsed.session.Path == tf.Path {
+				pt = prev.parsed
+			} else {
+				pt, err = s.parse(tf.SessionID, tf.Path)
+				if err != nil {
+					s.log.Warn("agy: parse transcript", "path", tf.Path, "err", err)
+					if !hasPrev || errors.Is(err, fs.ErrNotExist) {
+						continue
+					}
+					pt = prev.parsed
+				} else if !initial {
+					changedTranscripts[tf.SessionID] = true
+				}
 			}
 		}
 
@@ -667,10 +682,8 @@ func (s *Store) scan(initial bool) {
 	s.mu.Unlock()
 
 	if !initial {
-		s.addWatches()
-		s.notifyChanges(oldSums, newSums, changedTranscripts)
+		s.notifyChanges(oldSums, newSums, newSubPaths, changedTranscripts)
 	} else {
-		s.addWatches()
 		s.readyOnce.Do(func() { close(s.ready) })
 	}
 }
@@ -780,9 +793,13 @@ func foldSubagents(
 	return subs
 }
 
-func (s *Store) notifyChanges(oldSums, newSums map[string]published, changedTranscripts map[string]bool) {
-	for id := range changedTranscripts {
+func (s *Store) notifyChanges(oldSums, newSums map[string]published, newSubPaths map[string]string, changedTranscripts map[string]bool) {
+	for _, id := range slices.Sorted(maps.Keys(changedTranscripts)) {
 		if _, ok := newSums[id]; ok {
+			s.subs.notify(core.Event{Kind: core.EntriesChanged, SessionID: id})
+			continue
+		}
+		if _, ok := newSubPaths[id]; ok {
 			s.subs.notify(core.Event{Kind: core.EntriesChanged, SessionID: id})
 		}
 	}
@@ -805,103 +822,4 @@ func (s *Store) notifyChanges(oldSums, newSums map[string]published, changedTran
 	} else if len(changedIDs) > 1 {
 		s.subs.notify(core.Event{Kind: core.SessionsChanged})
 	}
-}
-
-func (s *Store) addWatches() {
-	if s.w == nil {
-		return
-	}
-	s.watchDir(s.paths.Dir)
-	brain := s.paths.BrainDir()
-	s.watchDir(brain)
-
-	ents, err := os.ReadDir(brain)
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		if !e.IsDir() {
-			continue
-		}
-		sessDir := filepath.Join(brain, e.Name())
-		s.watchDir(sessDir)
-		sysDir := filepath.Join(sessDir, ".system_generated")
-		s.watchDir(sysDir)
-		s.watchDir(filepath.Join(sysDir, "logs"))
-		s.watchDir(filepath.Join(sysDir, "subagents"))
-	}
-}
-
-func (s *Store) watchDir(dir string) {
-	err := s.w.Add(dir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fsnotify.ErrClosed) {
-		s.log.Warn("agy: watch", "dir", dir, "err", err)
-	}
-}
-
-func (s *Store) watchTree(root string) {
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			s.watchDir(p)
-		}
-		return nil
-	})
-}
-
-func (s *Store) watch() {
-	defer s.wg.Done()
-	timer := time.NewTimer(s.tn.debounce)
-	timer.Stop()
-	armed := false
-	arm := func() {
-		if !armed {
-			timer.Reset(s.tn.debounce)
-			armed = true
-		}
-	}
-
-	for {
-		select {
-		case <-s.done:
-			timer.Stop()
-			return
-		case ev, ok := <-s.w.Events:
-			if !ok {
-				return
-			}
-			if s.onEvent(ev) {
-				arm()
-			}
-		case err, ok := <-s.w.Errors:
-			if !ok {
-				return
-			}
-			s.log.Warn("agy: watch", "err", err)
-			if errors.Is(err, fsnotify.ErrEventOverflow) {
-				arm()
-			}
-		case <-timer.C:
-			armed = false
-			select {
-			case s.kick <- struct{}{}:
-			default:
-			}
-		}
-	}
-}
-
-func (s *Store) onEvent(ev fsnotify.Event) bool {
-	name := filepath.Clean(ev.Name)
-	brain := s.paths.BrainDir()
-	if ev.Has(fsnotify.Create) {
-		if fi, err := os.Lstat(name); err == nil && fi.IsDir() {
-			if name == brain || strings.HasPrefix(name, brain+string(filepath.Separator)) {
-				s.watchTree(name)
-			}
-		}
-	}
-	if !ev.Has(fsnotify.Create | fsnotify.Write | fsnotify.Remove | fsnotify.Rename) {
-		return false
-	}
-	return name == brain || strings.HasPrefix(name, brain+string(filepath.Separator))
 }

@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestStatStartTime(t *testing.T) {
@@ -69,5 +72,57 @@ func TestSystemProcessesSeesSelf(t *testing.T) {
 	}
 	if pc.Alive(1<<22+7, "") { // above the default pid_max
 		t.Error("absurd pid " + strconv.Itoa(1<<22+7) + " alive")
+	}
+}
+
+func TestProcCheckerRejectsUntrustedStat(t *testing.T) {
+	root := t.TempDir()
+	realStat := filepath.Join(root, "real-stat")
+	body := "10 (claude) S 1 10 10 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 5000 0 0"
+	if err := os.WriteFile(realStat, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, "10"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realStat, filepath.Join(root, "10", "stat")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "11"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, "11", "stat"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "12"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oversized := body + " " + strings.Repeat("x", maxProcStatBytes)
+	if err := os.WriteFile(filepath.Join(root, "12", "stat"), []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pc := procChecker{root: root}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if pc.Alive(10, "5000") {
+			t.Error("symlink stat treated as alive")
+		}
+		if pc.Alive(11, "") {
+			t.Error("FIFO stat treated as alive")
+		}
+		if pc.Alive(12, "5000") {
+			t.Error("oversized stat treated as alive")
+		}
+		if pc.Alive(0, "") || pc.Alive(-1, "") {
+			t.Error("non-positive pid treated as alive")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("procChecker hung on FIFO")
 	}
 }

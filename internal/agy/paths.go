@@ -185,7 +185,7 @@ func openRegular(path string) (*os.File, os.FileInfo, error) {
 		_ = f.Close()
 		return nil, nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		_ = f.Close()
 		return nil, nil, fmt.Errorf("read %s: not a regular file", path)
 	}

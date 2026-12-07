@@ -4,13 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 
 	"github.com/DanielTso/ccdeck/internal/core"
 )
@@ -1346,6 +1350,407 @@ func TestStorePopulatesResourcesAndSubagentEntries(t *testing.T) {
 	for _, bad := range []string{"", ".", "..", "../parent-1", "a/b", `a\b`, "sym-sub"} {
 		if _, err := s.Entries(bad, 0); !errors.Is(err, ErrUnknownSession) {
 			t.Errorf("Entries(%q) err = %v, want ErrUnknownSession", bad, err)
+		}
+	}
+}
+
+func TestTransientParseErrorRetainsSession(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	tp := writeTranscript(t, dir, "keep-1",
+		mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": now.Format(time.RFC3339),
+			"content":    "initial prompt",
+		}),
+	)
+
+	const (
+		failNone int32 = iota
+		failTransient
+		failNotExist
+	)
+	var (
+		failMode atomic.Int32
+		parsedCh = make(chan struct{}, 8)
+	)
+	s, err := newStore(Options{AgyDir: dir}, tuning{
+		noWatch: true,
+		poll:    time.Hour,
+		parse: func(id, path string) (parsedTranscript, error) {
+			defer func() {
+				select {
+				case parsedCh <- struct{}{}:
+				default:
+				}
+			}()
+			switch failMode.Load() {
+			case failTransient:
+				return parsedTranscript{}, errors.New("transient io error")
+			case failNotExist:
+				return parsedTranscript{}, fmt.Errorf("vanished: %w", fs.ErrNotExist)
+			default:
+				return parseTranscript(id, path)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("newStore: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	waitReady(t, s)
+	<-parsedCh
+
+	sess, ok := s.Session("keep-1")
+	if !ok || sess.Turns != 1 {
+		t.Fatalf("initial Session(keep-1) = %+v, ok=%v", sess, ok)
+	}
+
+	events, cancel := s.Subscribe()
+	defer cancel()
+
+	appendTranscript(t, tp, mustJSON(t, map[string]any{
+		"source":     "USER_EXPLICIT",
+		"type":       "USER_INPUT",
+		"created_at": now.Add(time.Second).Format(time.RFC3339),
+		"content":    "second prompt",
+	}))
+	failMode.Store(failTransient)
+	s.kick <- struct{}{}
+	select {
+	case <-parsedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for scan with transient error")
+	}
+	s.kick <- struct{}{}
+	select {
+	case <-parsedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for barrier scan")
+	}
+
+	retained, ok := s.Session("keep-1")
+	if !ok || retained.Turns != 1 {
+		t.Fatalf("session dropped or mutated on transient error: %+v, ok=%v", retained, ok)
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected event during transient error retention: %+v", ev)
+	default:
+	}
+
+	failMode.Store(failNone)
+	s.kick <- struct{}{}
+	deadline := time.After(2 * time.Second)
+	var gotEntries, gotSessions bool
+	for !gotEntries || !gotSessions {
+		select {
+		case ev := <-events:
+			if ev.Kind == core.EntriesChanged && ev.SessionID == "keep-1" {
+				gotEntries = true
+			}
+			if ev.Kind == core.SessionsChanged && ev.SessionID == "keep-1" {
+				gotSessions = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for recovery events (entries=%v, sessions=%v)", gotEntries, gotSessions)
+		}
+	}
+	if updated, ok := s.Session("keep-1"); !ok || updated.Turns != 2 {
+		t.Fatalf("recovered Session(keep-1) = %+v, ok=%v", updated, ok)
+	}
+
+	appendTranscript(t, tp, mustJSON(t, map[string]any{
+		"source":     "USER_EXPLICIT",
+		"type":       "USER_INPUT",
+		"created_at": now.Add(2 * time.Second).Format(time.RFC3339),
+		"content":    "third prompt",
+	}))
+	failMode.Store(failNotExist)
+	s.kick <- struct{}{}
+	select {
+	case ev := <-events:
+		if ev.Kind != core.SessionsChanged || ev.SessionID != "keep-1" {
+			t.Fatalf("expected SessionsChanged for vanished session, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SessionsChanged on ErrNotExist")
+	}
+	if _, ok := s.Session("keep-1"); ok {
+		t.Fatal("keep-1 should be removed on fs.ErrNotExist")
+	}
+
+	if os.Geteuid() != 0 {
+		dir2 := t.TempDir()
+		tp2 := writeTranscript(t, dir2, "perm-1",
+			mustJSON(t, map[string]any{
+				"source":     "USER_EXPLICIT",
+				"type":       "USER_INPUT",
+				"created_at": now.Format(time.RFC3339),
+				"content":    "ok",
+			}),
+		)
+		s2, err := newStore(Options{AgyDir: dir2}, tuning{noWatch: true, poll: time.Hour})
+		if err != nil {
+			t.Fatalf("newStore real chmod: %v", err)
+		}
+		defer func() {
+			_ = os.Chmod(tp2, 0o644)
+			_ = s2.Close()
+		}()
+		waitReady(t, s2)
+		if _, ok := s2.Session("perm-1"); !ok {
+			t.Fatal("perm-1 missing after initial scan")
+		}
+		evCh2, cancel2 := s2.Subscribe()
+		defer cancel2()
+
+		appendTranscript(t, tp2, mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": now.Add(time.Second).Format(time.RFC3339),
+			"content":    "unreadable",
+		}))
+		if err := os.Chmod(tp2, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		writeTranscript(t, dir2, "perm-barrier",
+			mustJSON(t, map[string]any{
+				"source":     "USER_EXPLICIT",
+				"type":       "USER_INPUT",
+				"created_at": now.Add(2 * time.Second).Format(time.RFC3339),
+				"content":    "barrier",
+			}),
+		)
+		s2.kick <- struct{}{}
+		deadline2 := time.After(2 * time.Second)
+	waitBarrier:
+		for {
+			select {
+			case ev := <-evCh2:
+				if ev.SessionID == "perm-1" {
+					t.Fatalf("unexpected event for perm-1 on EACCES: %+v", ev)
+				}
+				if ev.Kind == core.SessionsChanged && ev.SessionID == "perm-barrier" {
+					break waitBarrier
+				}
+			case <-deadline2:
+				t.Fatal("timed out waiting for EACCES barrier scan")
+			}
+		}
+		if got, ok := s2.Session("perm-1"); !ok || got.Turns != 1 {
+			t.Fatalf("perm-1 dropped or altered on EACCES: %+v, ok=%v", got, ok)
+		}
+	}
+}
+
+func TestSubagentEntriesChangedNotification(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	writeTranscript(t, dir, "parent-1",
+		mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": now.Add(-time.Minute).Format(time.RFC3339),
+			"content":    "delegate",
+		}),
+	)
+	subPath := writeTranscript(t, dir, "sub-1",
+		mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": now.Add(-30 * time.Second).Format(time.RFC3339),
+			"content":    "sub task",
+		}),
+	)
+	writeSubagentMeta(t, dir, "parent-1", "sub-1.json", map[string]any{
+		"conversationId": "sub-1",
+		"subagentDescriptor": map[string]any{
+			"typeName": "research",
+			"role":     "Explorer",
+		},
+	})
+
+	s, err := newStore(Options{AgyDir: dir}, tuning{
+		debounce: 10 * time.Millisecond,
+		poll:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newStore: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	waitReady(t, s)
+
+	if _, ok := s.Session("sub-1"); ok {
+		t.Fatal("sub-1 should not be a top-level session")
+	}
+
+	events, cancel := s.Subscribe()
+	defer cancel()
+
+	appendTranscript(t, subPath, mustJSON(t, map[string]any{
+		"source":        "MODEL",
+		"type":          "PLANNER_RESPONSE",
+		"created_at":    now.Format(time.RFC3339),
+		"model":         "gemini-2.5-pro",
+		"input_tokens":  100,
+		"output_tokens": 50,
+		"content":       "sub reply",
+	}))
+
+	deadline := time.After(3 * time.Second)
+	var gotSubEntries, gotParentSessions bool
+	for !gotSubEntries || !gotParentSessions {
+		select {
+		case ev := <-events:
+			if ev.Kind == core.EntriesChanged && ev.SessionID == "sub-1" {
+				gotSubEntries = true
+			}
+			if ev.Kind == core.SessionsChanged && ev.SessionID == "parent-1" {
+				gotParentSessions = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for subagent events (subEntries=%v, parentSessions=%v)",
+				gotSubEntries, gotParentSessions)
+		}
+	}
+
+	ents, err := s.Entries("sub-1", 0)
+	if err != nil || len(ents) != 2 || ents[1].Text != "sub reply" {
+		t.Fatalf("Entries(sub-1) = %+v, err=%v", ents, err)
+	}
+}
+
+func TestWatchIgnoresArtifactSubtreesAndUnrelatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	writeTranscript(t, dir, "sess-1",
+		mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": now.Format(time.RFC3339),
+			"content":    "hello",
+		}),
+	)
+	brain := Paths{Dir: dir}.BrainDir()
+	for _, d := range []string{
+		filepath.Join(brain, "sess-1", "artifacts", "nested", "deep"),
+		filepath.Join(brain, "sess-1", ".system_generated", "captures", "v1"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s, err := newStore(Options{AgyDir: dir}, tuning{
+		debounce: 10 * time.Millisecond,
+		poll:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newStore: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	waitReady(t, s)
+
+	assertNoIgnoredWatches := func() {
+		t.Helper()
+		for _, w := range s.w.WatchList() {
+			for _, bad := range []string{"artifacts", "nested", "deep", "captures", "browser", "v1"} {
+				if strings.Contains(w, bad) {
+					t.Fatalf("unexpected watch on %q", w)
+				}
+			}
+		}
+	}
+	assertNoIgnoredWatches()
+
+	ignoredDirs := []string{
+		filepath.Join(brain, "sess-1", "artifacts_new", "sub", "deep"),
+		filepath.Join(brain, "sess-1", ".system_generated", "browser"),
+	}
+	for _, d := range ignoredDirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ignoredFiles := []string{
+		filepath.Join(brain, "sess-1", "artifacts_new", "sub", "deep", "img.png"),
+		filepath.Join(brain, "sess-1", "task.md"),
+		filepath.Join(brain, "sess-1", ".system_generated", "logs", "debug.log"),
+		filepath.Join(brain, "sess-1", ".system_generated", "subagents", "readme.txt"),
+		filepath.Join(brain, "sess-1", ".system_generated", "browser", "trace.json"),
+	}
+	for _, f := range ignoredFiles {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("ignored"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, p := range append(ignoredDirs, ignoredFiles...) {
+		for _, op := range []fsnotify.Op{fsnotify.Create, fsnotify.Write, fsnotify.Remove} {
+			if s.onEvent(fsnotify.Event{Name: p, Op: op}) {
+				t.Fatalf("onEvent(%q, %v) = true, want false", p, op)
+			}
+		}
+	}
+
+	events, cancel := s.Subscribe()
+	defer cancel()
+
+	writeTranscript(t, dir, "sess-2",
+		mustJSON(t, map[string]any{
+			"source":     "USER_EXPLICIT",
+			"type":       "USER_INPUT",
+			"created_at": now.Add(time.Second).Format(time.RFC3339),
+			"content":    "new session",
+		}),
+	)
+
+	waitSess2 := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if ev.Kind == core.SessionsChanged && ev.SessionID == "sess-2" {
+				goto checkSubagent
+			}
+		case <-waitSess2:
+			t.Fatal("timed out waiting for sess-2 SessionsChanged")
+		}
+	}
+
+checkSubagent:
+	writeSubagentMeta(t, dir, "sess-1", "c1.json", map[string]any{
+		"conversationId": "sess-2",
+		"subagentDescriptor": map[string]any{
+			"typeName": "research",
+			"role":     "Explorer",
+		},
+	})
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if ev.Kind == core.SessionsChanged {
+				if sess, ok := s.Session("sess-1"); ok && len(sess.Subagents) == 1 {
+					assertNoIgnoredWatches()
+					watches := s.w.WatchList()
+					wantLogs := filepath.Join(brain, "sess-2", ".system_generated", "logs")
+					wantSub := filepath.Join(brain, "sess-1", ".system_generated", "subagents")
+					if !slices.Contains(watches, wantLogs) || !slices.Contains(watches, wantSub) {
+						t.Fatalf("WatchList %v missing incremental watches (%q, %q)", watches, wantLogs, wantSub)
+					}
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for incremental sess-1 subagent update")
 		}
 	}
 }

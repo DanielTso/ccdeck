@@ -95,7 +95,7 @@ func (m *Model) limitBadge(withReset bool) string {
 	}
 	st := m.env.st
 	style := st.limitStyle(l)
-	s := st.muted.Render(l.Window+" ") + style.Render(limitGlyph(l.UsedPercent)+" "+limitPercent(l))
+	s := st.muted.Render(oneLine(l.Window)+" ") + style.Render(limitGlyph(l.UsedPercent)+" "+limitPercent(l))
 	if withReset && !l.ResetsAt.IsZero() {
 		s += st.muted.Render(" ↻" + untilReset(m.env.now(), l.ResetsAt))
 	}
@@ -121,8 +121,8 @@ func (v *usageView) limitsLines() []string {
 		var detail []string
 		if l.Window == "spend" && l.LimitUSD > 0 {
 			d := fmt.Sprintf("$%.2f of $%.2f", l.UsedUSD, l.LimitUSD)
-			if l.Period != "" {
-				d += " " + l.Period
+			if p := oneLine(l.Period); p != "" {
+				d += " " + p
 			}
 			detail = append(detail, d)
 		}

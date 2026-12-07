@@ -48,13 +48,15 @@ func cacheFileName(claudeDir string) string {
 	return fmt.Sprintf("index-%x.json", sum[:8])
 }
 
+const maxCacheBytes = 64 << 20
+
 // loadCache reads the cache at path. A missing, unreadable or outdated
 // cache is no cache.
 func (s *Store) loadCache() map[string]cachedFile {
 	if s.cachePath == "" {
 		return nil
 	}
-	data, err := os.ReadFile(s.cachePath)
+	data, err := claude.ReadFileBounded(s.cachePath, maxCacheBytes)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			s.log.Warn("index: read cache", "err", err)

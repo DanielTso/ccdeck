@@ -922,3 +922,31 @@ func TestNewFallbackAndNewForSource(t *testing.T) {
 		}
 	})
 }
+
+func TestParsePPID(t *testing.T) {
+	tests := []struct {
+		name    string
+		out     string
+		want    int
+		wantErr bool
+	}{
+		{"plain", "1234\n", 1234, false},
+		{"leading spaces", "   567 \n", 567, false},
+		{"zero", " 0\n", 0, false},
+		{"empty", "  \n", 0, true},
+		{"non-numeric", "pid\n", 0, true},
+		{"negative", "-1\n", 0, true},
+		{"multi-line", "12\n34\n", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parsePPID(tt.out)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("ppid = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}

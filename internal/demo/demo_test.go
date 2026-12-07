@@ -394,3 +394,30 @@ func TestLiveResourcesPopulateAndFluctuate(t *testing.T) {
 		t.Error("expected Live.Resources to fluctuate across steps")
 	}
 }
+
+func TestSubagentEntries(t *testing.T) {
+	st, _ := newTest(t, 1)
+	found := 0
+	for _, s := range st.Sessions() {
+		for _, sub := range s.Subagents {
+			found++
+			all, err := st.Entries(sub.ID, 0)
+			if err != nil {
+				t.Fatalf("Entries(%q, 0) failed: %v", sub.ID, err)
+			}
+			if len(all) == 0 {
+				t.Fatalf("Entries(%q, 0) returned empty transcript", sub.ID)
+			}
+			tail, err := st.Entries(sub.ID, 2)
+			if err != nil {
+				t.Fatalf("Entries(%q, 2) failed: %v", sub.ID, err)
+			}
+			if len(tail) != min(2, len(all)) || !reflect.DeepEqual(tail, all[len(all)-len(tail):]) {
+				t.Fatalf("Entries(%q, 2) = %+v, want tail of %+v", sub.ID, tail, all)
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("expected demo sessions with subagents")
+	}
+}

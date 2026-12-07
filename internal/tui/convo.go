@@ -137,8 +137,8 @@ func resultLine(st styles, e core.Entry, w int) string {
 }
 
 func toolName(e core.Entry) string {
-	if e.Tool == "" {
-		return "tool"
+	if t := oneLine(e.Tool); t != "" {
+		return t
 	}
-	return e.Tool
+	return "tool"
 }

@@ -292,45 +292,7 @@ func (m *Model) header() string {
 
 	if len(m.openTabs) > 0 {
 		avail := m.width - width(left) - width(minRight) - 1
-		if avail >= 8 {
-			left += st.faint.Render(g.gutter) + " "
-			avail -= 2
-			titleMax := max(min(18, (avail/len(m.openTabs))-6), 4)
-			for i, tab := range m.openTabs {
-				num := itoa(4 + i)
-				short := truncate(oneLine(tab.title), titleMax)
-				active := m.active == viewTranscript && m.activeTab == i
-				style := st.tab
-				if active {
-					style = st.tabActive
-				}
-				labelText := short
-				if st.typo.TabStyle == "bracket" && active {
-					labelText = "[" + short + "]"
-				}
-				bodySeg := st.muted.Render(num) + " " + style.Render(labelText)
-				closeSeg := " " + st.muted.Render(g.closeTab)
-				need := width(bodySeg) + width(closeSeg)
-				if i > 0 {
-					need += 2
-				}
-				if width(left)+need+1+width(minRight) > m.width {
-					break
-				}
-				if i > 0 {
-					left += "  "
-				}
-				x0 := width(left)
-				left += bodySeg
-				closeX0 := width(left)
-				left += closeSeg
-				x1 := width(left)
-				m.headerHits = append(m.headerHits,
-					headerHit{x0: x0, x1: closeX0, view: viewTranscript, tabIdx: i},
-					headerHit{x0: closeX0, x1: x1, view: viewTranscript, tabIdx: i, closeTab: true},
-				)
-			}
-		}
+		left = m.appendOpenTabs(left, avail, renderTabLabel)
 	} else if m.active == viewTranscript {
 		left += st.faint.Render(g.prompt) + " " + st.tabActive.Render(viewTitles[viewTranscript])
 	}
@@ -389,4 +351,88 @@ func (m *Model) counts(compact bool) string {
 	}
 	parts = append(parts, st.muted.Render(total))
 	return strings.Join(parts, st.faint.Render("  "))
+}
+
+func (m *Model) appendOpenTabs(left string, avail int, renderTabLabel func(num, label string, active bool) string) string {
+	if avail < 8 {
+		return left
+	}
+	st := m.env.st
+	g := st.glyphSet()
+	tabAvail := avail - 2
+	titleMax := max(min(18, (tabAvail/len(m.openTabs))-6), 4)
+
+	type renderedTab struct {
+		bodySeg  string
+		closeSeg string
+		titleW   int
+		w        int
+	}
+	buildTab := func(i, maxTitle int) renderedTab {
+		tab := m.openTabs[i]
+		short := truncate(oneLine(tab.title), maxTitle)
+		active := m.active == viewTranscript && m.activeTab == i
+		bodySeg := renderTabLabel(itoa(4+i), short, active)
+		closeSeg := " " + st.muted.Render(g.closeTab)
+		return renderedTab{
+			bodySeg:  bodySeg,
+			closeSeg: closeSeg,
+			titleW:   width(short),
+			w:        width(bodySeg) + width(closeSeg),
+		}
+	}
+
+	tabs := make([]renderedTab, len(m.openTabs))
+	for i := range m.openTabs {
+		tabs[i] = buildTab(i, titleMax)
+	}
+	anchor := 0
+	if m.activeTab >= 0 && m.activeTab < len(tabs) {
+		anchor = m.activeTab
+	}
+	if tabs[anchor].w > tabAvail {
+		overhead := tabs[anchor].w - tabs[anchor].titleW
+		if fitTitle := tabAvail - overhead; fitTitle >= 1 {
+			tabs[anchor] = buildTab(anchor, fitTitle)
+		}
+	}
+	if tabs[anchor].w > tabAvail {
+		return left
+	}
+
+	lo, hi := anchor, anchor
+	used := tabs[anchor].w
+	for {
+		expanded := false
+		if hi+1 < len(tabs) && used+2+tabs[hi+1].w <= tabAvail {
+			hi++
+			used += 2 + tabs[hi].w
+			expanded = true
+		}
+		if lo-1 >= 0 && used+2+tabs[lo-1].w <= tabAvail {
+			lo--
+			used += 2 + tabs[lo].w
+			expanded = true
+		}
+		if !expanded {
+			break
+		}
+	}
+
+	left += st.faint.Render(g.gutter) + " "
+	for i := lo; i <= hi; i++ {
+		if i > lo {
+			left += "  "
+		}
+		x0 := width(left)
+		left += tabs[i].bodySeg
+		closeX0 := width(left)
+		left += tabs[i].closeSeg
+		x1 := width(left)
+		m.headerHits = append(m.headerHits,
+			headerHit{x0: x0, x1: closeX0, view: viewTranscript, tabIdx: i},
+			headerHit{x0: closeX0, x1: x1, view: viewTranscript, tabIdx: i, closeTab: true},
+		)
+	}
+	return left
 }

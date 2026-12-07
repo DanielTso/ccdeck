@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -177,5 +178,104 @@ func TestTailerNoticesReplacementWithTheSameLineBoundaries(t *testing.T) {
 				t.Errorf("replaced file: resets=%d lines=%q err=%v", r.resets, r.lines, err)
 			}
 		})
+	}
+}
+
+func TestTailerRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "real.jsonl")
+	if err := os.WriteFile(realFile, []byte("{\"a\":1}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(dir, "link.jsonl")
+	if err := os.Symlink(realFile, sym); err != nil {
+		t.Fatal(err)
+	}
+	var r recorder
+	if _, err := NewTailer(sym, 0).Read(&r); err == nil {
+		t.Fatal("Tailer.Read(symlink): want error")
+	}
+	if len(r.lines) != 0 {
+		t.Errorf("Tailer delivered %d lines from symlink", len(r.lines))
+	}
+}
+
+func TestTailerSkipsOversizedLinesAndAlignsOffset(t *testing.T) {
+	first := line(`"type":"user"`, `"timestamp":"2026-01-10T10:00:00.000Z"`, `"isSidechain":false`, `"message":{"content":"first"}`) + "\n"
+	oversized := `{"type":"assistant","pad":"` + strings.Repeat("x", 150*1024) + `"}` + "\n"
+	third := line(`"type":"assistant"`, `"timestamp":"2026-01-10T10:01:00.000Z"`, `"isSidechain":false`,
+		`"message":{"id":"m1","model":"claude-test-1","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":7}}`) + "\n"
+
+	p := writeFile(t, "oversized.jsonl", first+oversized+third)
+	tl := NewTailer(p, 0)
+	var r recorder
+	n, err := tl.readContextBounded(context.Background(), &r, 512)
+	if err != nil || n != 2 {
+		t.Fatalf("readContextBounded(recorder): n=%d err=%v", n, err)
+	}
+	if want := int64(len(first) + len(oversized) + len(third)); tl.Offset() != want {
+		t.Fatalf("offset = %d, want %d", tl.Offset(), want)
+	}
+	if len(r.lines) != 2 || r.lines[0] != first || r.lines[1] != third {
+		t.Errorf("delivered lines = %q, want [%q, %q]", r.lines, first, third)
+	}
+
+	acc := NewAccumulator()
+	accTail := NewTailer(p, 0)
+	if _, err := accTail.readContextBounded(context.Background(), acc, 512); err != nil {
+		t.Fatal(err)
+	}
+	st := acc.State()
+	if st.Offset != accTail.Offset() || st.Lines != 3 || st.Skipped != 1 || st.Turns != 1 || st.Messages != 1 {
+		t.Errorf("acc state = %+v, tail offset = %d", st, accTail.Offset())
+	}
+
+	p2 := writeFile(t, "partial-oversized.jsonl", first+oversized[:len(oversized)-1])
+	acc2 := NewAccumulator()
+	tl2 := NewTailer(p2, 0)
+	n, err = tl2.readContextBounded(context.Background(), acc2, 512)
+	if err != nil || n != 1 || tl2.Offset() != int64(len(first)) {
+		t.Fatalf("before newline: n=%d err=%v offset=%d want %d", n, err, tl2.Offset(), len(first))
+	}
+	appendFile(t, p2, "\n"+third)
+	n, err = tl2.readContextBounded(context.Background(), acc2, 512)
+	if err != nil || n != 1 || tl2.Offset() != int64(len(first)+len(oversized)+len(third)) {
+		t.Fatalf("after newline: n=%d err=%v offset=%d", n, err, tl2.Offset())
+	}
+	if st := acc2.State(); st.Offset != tl2.Offset() || st.Lines != 3 || st.Skipped != 1 || st.Messages != 1 {
+		t.Errorf("acc2 state = %+v", st)
+	}
+}
+
+func TestTailerRealMaxLineBytes(t *testing.T) {
+	first := line(`"type":"user"`, `"timestamp":"2026-01-10T10:00:00.000Z"`, `"isSidechain":false`, `"message":{"content":"hi"}`) + "\n"
+	oversized := `{"type":"assistant","pad":"` + strings.Repeat("a", maxLineBytes) + `"}` + "\n"
+	last := line(`"type":"assistant"`, `"timestamp":"2026-01-10T10:01:00.000Z"`, `"isSidechain":false`,
+		`"message":{"id":"m1","model":"claude-test-1","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":3,"output_tokens":4}}`) + "\n"
+
+	p := filepath.Join(t.TempDir(), "big.jsonl")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{first, oversized, last} {
+		if _, err := f.WriteString(s); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	acc := NewAccumulator()
+	tl := NewTailer(p, 0)
+	n, err := tl.Read(acc)
+	if err != nil || n != 2 {
+		t.Fatalf("Read: n=%d err=%v", n, err)
+	}
+	st := acc.State()
+	if st.Lines != 3 || st.Skipped != 1 || st.Offset != tl.Offset() || st.Messages != 1 {
+		t.Errorf("state = %+v, tail offset = %d", st, tl.Offset())
 	}
 }

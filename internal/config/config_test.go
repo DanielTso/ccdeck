@@ -615,3 +615,46 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadRejectsOversizedFileAndAllowsSymlink(t *testing.T) {
+	t.Run("oversized file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "huge.toml")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(maxConfigBytes + 1); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = Load(path)
+		if err == nil {
+			t.Fatal("want an error for oversized config file")
+		}
+		if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Errorf("err = %v, want path and size error", err)
+		}
+	})
+
+	t.Run("symlink to regular dotfile", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "dotfiles", "ccdeck.toml")
+		write(t, target, "theme = \"ember\"\n")
+		link := filepath.Join(dir, "config.toml")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := Load(link)
+		if err != nil {
+			t.Fatalf("Load(symlink) failed: %v", err)
+		}
+		if got.Theme != "ember" {
+			t.Errorf("Theme = %q, want ember", got.Theme)
+		}
+	})
+}

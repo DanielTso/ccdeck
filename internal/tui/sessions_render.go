@@ -156,8 +156,8 @@ func (v *sessionsView) columns(w int) columns {
 func (v *sessionsView) renderRow(r row, selected bool, c columns) string {
 	st := v.env.st
 	if r.s == nil {
-		name := projectName(r.dir)
-		dir := v.env.homePath(r.dir)
+		name := oneLine(projectName(r.dir))
+		dir := oneLine(v.env.homePath(r.dir))
 		head := " " + st.bold.Render(name) + " " + st.muted.Render(itoa(r.count))
 		rest := c.w - width(head) - 1
 		if rest > width(dir)+4 {
@@ -182,10 +182,10 @@ func (v *sessionsView) renderRow(r row, selected bool, c columns) string {
 	b.WriteString(marker + st.mark(s.Status()) + st.text.Render(" "))
 	b.WriteString(title.Render(fit(oneLine(s.Title), c.title)))
 	if c.project > 0 {
-		b.WriteString(gap + st.muted.Render(fit(projectName(s.ProjectDir), c.project)))
+		b.WriteString(gap + st.muted.Render(fit(oneLine(projectName(s.ProjectDir)), c.project)))
 	}
 	if c.model > 0 {
-		b.WriteString(gap + st.muted.Render(fit(shortModel(s.Model), c.model)))
+		b.WriteString(gap + st.muted.Render(fit(oneLine(shortModel(s.Model)), c.model)))
 	}
 	if c.gauge > 0 {
 		b.WriteString(gap + st.gauge(s, c.gauge))
@@ -215,7 +215,7 @@ func (v *sessionsView) renderHits(w, n int) []string {
 		}
 		project := "—"
 		if s, ok := v.env.session(h.SessionID); ok {
-			project = projectName(s.ProjectDir)
+			project = oneLine(projectName(s.ProjectDir))
 		}
 		pw := min(max(w/5, 8), 16)
 		tw := max(w-4-4-pw-4, 4)
@@ -235,6 +235,9 @@ func (v *sessionsView) renderPreview(w, h int) string {
 		return clip("", w, h)
 	}
 	iw := w - 3 // one cell of margin on the left, two on the right
+	if iw <= 0 {
+		return clip("", w, h)
+	}
 	var lines []string
 	if h < 18 {
 		lines = v.previewCompact(s, iw)
@@ -259,8 +262,8 @@ func (v *sessionsView) statusLines(s core.Session, w int) []string {
 	state := st.badge(s.Status())
 	if s.Live != nil {
 		state += st.muted.Render(" for " + since(now, s.Live.StatusSince))
-		if s.Live.Name != "" {
-			state += st.muted.Render(" · " + s.Live.Name)
+		if name := oneLine(s.Live.Name); name != "" {
+			state += st.muted.Render(" · " + name)
 		}
 	} else {
 		state += st.muted.Render(" " + ago(now, s.LastActivity))
@@ -282,9 +285,9 @@ func (v *sessionsView) previewCompact(s core.Session, w int) []string {
 	lines := []string{prevChrome.titleStyle.Bold(true).Render(truncate(oneLine(s.Title), w))}
 	lines = append(lines, v.statusLines(s, w)...)
 	sep := st.faint.Render(" · ")
-	meta := st.text.Render(projectName(s.ProjectDir))
+	meta := st.text.Render(oneLine(projectName(s.ProjectDir)))
 	if s.Model != "" {
-		meta += sep + st.muted.Render(shortModel(s.Model))
+		meta += sep + st.muted.Render(oneLine(shortModel(s.Model)))
 	}
 	meta += sep + st.gaugeInline(s) + sep + st.muted.Render(fmtCost(s.CostKind, s.CostUSD))
 	lines = append(lines, truncate(meta, w))
@@ -328,25 +331,26 @@ func (v *sessionsView) previewFull(s core.Session, w int) []string {
 	lines = append(lines, "")
 
 	field := func(label, value string) {
-		lines = append(lines, st.muted.Render(fit(label, 9))+truncate(value, w-9))
+		lw := max(9, width(label)+1)
+		lines = append(lines, st.muted.Render(fit(label, lw))+truncate(value, max(w-lw, 0)))
 	}
-	name := projectName(s.ProjectDir)
+	name := oneLine(projectName(s.ProjectDir))
 	field("project", st.text.Render(name)+"  "+
-		st.muted.Render(truncateLeft(v.env.homePath(s.ProjectDir), max(w-9-width(name)-2, 4))))
-	if s.GitBranch != "" {
-		field("branch", st.text.Render(s.GitBranch))
+		st.muted.Render(truncateLeft(oneLine(v.env.homePath(s.ProjectDir)), max(w-9-width(name)-2, 4))))
+	if b := oneLine(s.GitBranch); b != "" {
+		field("branch", st.text.Render(b))
 	}
 	if s.Model != "" {
-		model := st.text.Render(shortModel(s.Model))
-		if s.Version != "" {
-			model += st.muted.Render("  v" + s.Version)
+		model := st.text.Render(oneLine(shortModel(s.Model)))
+		if ver := oneLine(s.Version); ver != "" {
+			model += st.muted.Render("  v" + ver)
 		}
 		field("model", model)
 	}
 	if !s.StartedAt.IsZero() {
 		field("started", st.text.Render(ago(now, s.StartedAt))+st.muted.Render(" · "+s.StartedAt.Local().Format("Jan 2 15:04")))
 	}
-	field("context", v.contextLine(s, w-9))
+	field("context", v.contextLine(s, max(w-9, 0)))
 	if u := s.TotalUsage(); u.Total() > 0 {
 		field("tokens", st.text.Render(fmtTokens(u.Total()))+st.muted.Render(" total · ")+
 			st.text.Render(fmtTokens(u.Fresh()))+st.muted.Render(" fresh · ")+
@@ -389,7 +393,7 @@ func (v *sessionsView) agentLines(s core.Session, w int) []string {
 			break
 		}
 		tail := fitRight(fmtTokens(a.Usage.Fresh()), 5) + "  " + fitRight(relTime(now, a.LastActivity), 3)
-		typ := fit(a.Type, min(16, max(w/5, 6)))
+		typ := fit(oneLine(a.Type), min(16, max(w/5, 6)))
 		desc := max(w-9-width(typ)-2-width(tail)-2, 4)
 		lines = append(lines, indent+st.text.Render(typ)+"  "+
 			st.muted.Render(fit(oneLine(a.Description), desc))+"  "+st.muted.Render(tail))

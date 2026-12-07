@@ -184,6 +184,9 @@ func (t *transcriptView) Update(msg tea.Msg) tea.Cmd {
 	case tea.MouseWheelMsg:
 		t.scrollBy(wheelDelta(msg))
 	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return nil
+		}
 		t.click(msg.Y)
 	}
 	return nil
@@ -299,7 +302,7 @@ func (t *transcriptView) relayout() {
 		return
 	}
 	anchor, within := t.itemAt(t.offset), 0
-	if anchor >= 0 {
+	if anchor >= 0 && anchor+1 < len(t.starts) {
 		within = t.offset - t.starts[anchor]
 	}
 	comfy := t.isComfy()
@@ -462,7 +465,7 @@ func (t *transcriptView) keepSelectionVisible() {
 		return
 	}
 	t.sel = -1
-	for i := first; i <= last; i++ {
+	for i := first; i <= last && i < len(t.items); i++ {
 		if t.items[i].fold {
 			t.sel = i
 			return
@@ -473,6 +476,9 @@ func (t *transcriptView) keepSelectionVisible() {
 // reveal scrolls so item i's first line is on screen, a third of the way
 // down when it was not.
 func (t *transcriptView) reveal(i int) {
+	if i < 0 || i+1 >= len(t.starts) {
+		return
+	}
 	if top := t.starts[i]; top < t.offset || top >= t.offset+t.bodyH() {
 		t.scrollTo(top - t.bodyH()/3)
 	}
@@ -496,7 +502,7 @@ func (t *transcriptView) selectFold(dir int) {
 // toggle expands or folds item i, keeping its first line where it is on
 // screen, also while following: the body opens downwards.
 func (t *transcriptView) toggle(i int) {
-	if i < 0 || i >= len(t.items) || !t.items[i].fold {
+	if i < 0 || i >= len(t.items) || i+1 >= len(t.starts) || !t.items[i].fold {
 		return
 	}
 	if i == t.opened {
@@ -506,7 +512,9 @@ func (t *transcriptView) toggle(i int) {
 	t.setExpanded(i, !t.items[i].expanded)
 	t.follow = false
 	t.relayout()
-	t.scrollTo(t.starts[i] - row)
+	if i+1 < len(t.starts) {
+		t.scrollTo(t.starts[i] - row)
+	}
 	t.reveal(i)
 }
 

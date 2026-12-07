@@ -1,6 +1,7 @@
 package launch
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,10 +17,6 @@ type Procs interface {
 
 // procFS is Procs backed by a /proc-style directory.
 type procFS struct{ root string }
-
-// systemProcs reads the real /proc. On systems without one every lookup fails
-// and Focus reports that the session cannot be reached.
-func systemProcs() Procs { return procFS{root: "/proc"} }
 
 func (p procFS) Parent(pid int) (int, error) {
 	data, err := os.ReadFile(filepath.Join(p.root, strconv.Itoa(pid), "stat"))
@@ -45,6 +42,21 @@ func parentFromStat(stat string) (int, error) {
 	ppid, err := strconv.Atoi(fields[1])
 	if err != nil {
 		return 0, fmt.Errorf("malformed stat line %q: %w", stat, err)
+	}
+	return ppid, nil
+}
+
+func parsePPID(out string) (int, error) {
+	s := strings.TrimSpace(out)
+	if s == "" {
+		return 0, errors.New("empty ps output")
+	}
+	ppid, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("malformed ppid %q: %w", s, err)
+	}
+	if ppid < 0 {
+		return 0, fmt.Errorf("negative ppid %d", ppid)
 	}
 	return ppid, nil
 }

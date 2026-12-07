@@ -542,6 +542,13 @@ func Write(dir string, r Report) error {
 
 // Read reads one state file.
 func Read(path string) (Report, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return Report{}, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return Report{}, fmt.Errorf("%w: not a regular file", errFormat)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return Report{}, err
@@ -551,7 +558,7 @@ func Read(path string) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		return Report{}, fmt.Errorf("%w: not a regular file", errFormat)
 	}
 	if info.Size() > maxFile {

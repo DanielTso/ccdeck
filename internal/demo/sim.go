@@ -39,17 +39,21 @@ func (st *Store) build(sp spec, now time.Time) *session {
 		s.ToolCalls = max(s.ToolCalls, uses)
 		s.Usage[sp.model] = st.usageFor(s.Messages, sp.context)
 	}
+	subentries := map[string][]core.Entry{}
 	for i, a := range sp.agents {
+		subID := sp.id[:8] + "-a" + string(rune('1'+i))
+		subLast := last.Add(-time.Duration(i*7+2) * time.Minute)
 		u := st.usageFor(3+st.rng.IntN(8), 8_000+int64(st.rng.IntN(30_000)))
 		s.Subagents = append(s.Subagents, core.Subagent{
-			ID:           sp.id[:8] + "-a" + string(rune('1'+i)),
+			ID:           subID,
 			Type:         a.typ,
 			Description:  a.desc,
 			Model:        a.model,
 			Usage:        u,
-			LastActivity: last.Add(-time.Duration(i*7+2) * time.Minute),
+			LastActivity: subLast,
 		})
 		s.Usage[a.model] = s.Usage[a.model].Add(u)
+		subentries[subID] = buildSubagentEntries(subID, a, subLast)
 	}
 	switch sp.cost {
 	case core.CostReported:
@@ -81,7 +85,7 @@ func (st *Store) build(sp spec, now time.Time) *session {
 		}
 	}
 
-	x := &session{s: s, active: sp.active}
+	x := &session{s: s, subentries: subentries, active: sp.active}
 	n := len(sp.convo)
 	for i, l := range sp.convo {
 		at := start
@@ -121,12 +125,37 @@ func (x *session) add(l line, at time.Time) {
 	switch l.kind {
 	case core.EntryToolUse:
 		x.tools++
-		x.pending = fmt.Sprintf("toolu_%s_%03d", x.s.ID[:8], x.tools)
+		prefix := x.s.ID
+		if len(prefix) > 8 {
+			prefix = prefix[:8]
+		}
+		x.pending = fmt.Sprintf("toolu_%s_%03d", prefix, x.tools)
 		e.ToolID = x.pending
 	case core.EntryToolResult:
 		e.ToolID, x.pending = x.pending, ""
 	}
 	x.entries = append(x.entries, e)
+}
+
+func buildSubagentEntries(subID string, a agentSpec, end time.Time) []core.Entry {
+	convo := a.convo
+	if len(convo) == 0 {
+		convo = []line{
+			prompt(a.desc),
+			say(fmt.Sprintf("Completed %s task: %s.", a.typ, a.desc)),
+		}
+	}
+	tmp := &session{s: core.Session{ID: subID, Model: a.model}}
+	start := end.Add(-3 * time.Minute)
+	n := len(convo)
+	for i, l := range convo {
+		at := start
+		if n > 1 {
+			at = start.Add(3 * time.Minute * time.Duration(i) / time.Duration(n-1))
+		}
+		tmp.add(l, at)
+	}
+	return tmp.entries
 }
 
 // seedHistory fills a month of daily totals: invented background traffic

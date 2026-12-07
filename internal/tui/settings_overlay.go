@@ -50,8 +50,13 @@ func boolLabel(b bool) string {
 
 func (m *Model) settingsItems() []settingsItem {
 	themeName := ""
-	if !m.autoTheme && m.themeIdx >= 0 && m.themeIdx < len(m.themes) {
+	if m.themeIdx >= 0 && m.themeIdx < len(m.themes) {
 		themeName = m.themes[m.themeIdx].name
+		if m.autoTheme {
+			themeName = "auto (" + themeName + ")"
+		}
+	} else if m.autoTheme {
+		themeName = "auto"
 	}
 	return []settingsItem{
 		{
@@ -257,6 +262,7 @@ func (m *Model) settingsBox() string {
 	if m.settings.cursor >= m.settings.scroll+maxVisible {
 		m.settings.scroll = m.settings.cursor - maxVisible + 1
 	}
+	m.settings.scroll = min(max(m.settings.scroll, 0), max(len(items)-maxVisible, 0))
 	start := m.settings.scroll
 	end := min(start+maxVisible, len(items))
 

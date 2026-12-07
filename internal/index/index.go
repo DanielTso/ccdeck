@@ -138,10 +138,8 @@ type Store struct {
 	// prevCache is the cache read at start-up, until the scan completes:
 	// a save before then keeps the entries of transcripts not read yet.
 	prevCache map[string]cachedFile
-	// meters are the status-line reports by session id; meterWatched is
-	// set once the meter directory is watched.
-	meters       map[string]meterFile
-	meterWatched bool
+	meters    map[string]meterFile
+	meterInfo os.FileInfo
 
 	mu     sync.Mutex
 	sums   map[string]published

@@ -11,6 +11,8 @@ import (
 	"os"
 )
 
+const maxLineBytes = 16 << 20
+
 // Sink receives the lines a Tailer reads.
 type Sink interface {
 	// Line is called once per complete line, in file order. offset is the
@@ -22,10 +24,18 @@ type Sink interface {
 	Reset()
 }
 
+// SkipSink may be implemented by a Sink to record lines that Tailer skipped
+// (for example, lines exceeding maxLineBytes) without buffering them in
+// memory, keeping byte offsets and skipped counts aligned.
+type SkipSink interface {
+	Sink
+	Skip(offset, length int64)
+}
+
 // Tailer reads one JSON Lines file incrementally. Each Read delivers the
 // complete lines appended since the previous Read; a partial last line (no
-// trailing newline yet) is held back until it is complete. Lines may be
-// arbitrarily long.
+// trailing newline yet) is held back until it is complete. Lines longer than
+// maxLineBytes are skipped while keeping the offset aligned at the next newline.
 //
 // A Tailer notices a file that was replaced rather than appended to: one
 // that shrank, one whose offset no longer ends a line, and, by a
@@ -105,7 +115,11 @@ func (t *Tailer) Read(s Sink) (int, error) { return t.ReadContext(context.Backgr
 // ctx's error with the lines delivered so far. The Tailer stays at a line
 // boundary, so the sink's state is consistent and a later Read continues.
 func (t *Tailer) ReadContext(ctx context.Context, s Sink) (int, error) {
-	f, err := os.Open(t.path)
+	return t.readContextBounded(ctx, s, maxLineBytes)
+}
+
+func (t *Tailer) readContextBounded(ctx context.Context, s Sink, maxLine int64) (int, error) {
+	f, _, err := OpenRegular(t.path)
 	if err != nil {
 		return 0, err
 	}
@@ -117,22 +131,56 @@ func (t *Tailer) ReadContext(ctx context.Context, s Sink) (int, error) {
 	if _, err := f.Seek(t.offset, io.SeekStart); err != nil {
 		return 0, fmt.Errorf("seek %s: %w", t.path, err)
 	}
+	startOffset := t.offset
 	r := bufio.NewReaderSize(f, 64*1024)
 	n := 0
+	var buf []byte
+	skipper, _ := s.(SkipSink)
 	for {
 		if err := ctx.Err(); err != nil {
-			return n, errors.Join(err, t.remember(f, n > 0))
+			return n, errors.Join(err, t.remember(f, t.offset != startOffset))
 		}
-		line, err := r.ReadBytes('\n')
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				// A partial line, if any, waits for its newline.
-				return n, t.remember(f, n > 0)
+		frag, readErr := r.ReadSlice('\n')
+		lineLen := int64(len(frag))
+		oversized := false
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			buf = append(buf[:0], frag...)
+			if int64(len(buf)) > maxLine {
+				oversized = true
+				buf = nil
 			}
-			return n, fmt.Errorf("read %s: %w", t.path, err)
+			for errors.Is(readErr, bufio.ErrBufferFull) {
+				frag, readErr = r.ReadSlice('\n')
+				lineLen += int64(len(frag))
+				if !oversized {
+					if int64(len(buf))+int64(len(frag)) > maxLine {
+						oversized = true
+						buf = nil
+					} else {
+						buf = append(buf, frag...)
+					}
+				}
+			}
+			frag = buf
+		} else if lineLen > maxLine {
+			oversized = true
 		}
-		s.Line(t.offset, line)
-		t.offset += int64(len(line))
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				// A partial line, if any, waits for its newline.
+				return n, t.remember(f, t.offset != startOffset)
+			}
+			return n, fmt.Errorf("read %s: %w", t.path, readErr)
+		}
+		if oversized {
+			if skipper != nil {
+				skipper.Skip(t.offset, lineLen)
+			}
+			t.offset += lineLen
+			continue
+		}
+		s.Line(t.offset, frag)
+		t.offset += lineLen
 		n++
 	}
 }

@@ -47,12 +47,13 @@ type Store struct {
 
 // session is one simulated session and its conversation.
 type session struct {
-	s       core.Session
-	entries []core.Entry
-	active  bool // the simulation moves it
-	beat    int  // position in the work script
-	tools   int  // tool calls made, for tool ids
-	pending string
+	s          core.Session
+	entries    []core.Entry
+	subentries map[string][]core.Entry
+	active     bool // the simulation moves it
+	beat       int  // position in the work script
+	tools      int  // tool calls made, for tool ids
+	pending    string
 }
 
 var _ core.Store = (*Store)(nil)
@@ -120,15 +121,15 @@ func (st *Store) Session(id string) (core.Session, bool) {
 	return core.Session{}, false
 }
 
-// Entries returns up to limit most recent entries of a session, oldest first.
+// Entries returns up to limit most recent entries of a session or subagent,
+// oldest first.
 func (st *Store) Entries(id string, limit int) ([]core.Entry, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	x := st.find(id)
-	if x == nil {
+	e, ok := st.findEntries(id)
+	if !ok {
 		return nil, errors.New("demo: no session " + id)
 	}
-	e := x.entries
 	if limit > 0 && len(e) > limit {
 		e = e[len(e)-limit:]
 	}
@@ -301,6 +302,18 @@ func (st *Store) find(id string) *session {
 		}
 	}
 	return nil
+}
+
+func (st *Store) findEntries(id string) ([]core.Entry, bool) {
+	if x := st.find(id); x != nil {
+		return x.entries, true
+	}
+	for _, x := range st.sessions {
+		if e, ok := x.subentries[id]; ok {
+			return e, true
+		}
+	}
+	return nil, false
 }
 
 // clone copies the parts of a session that the simulation mutates, so a

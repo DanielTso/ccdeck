@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -18,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,10 +103,17 @@ func (u *updater) run(ctx context.Context, out io.Writer, checkOnly bool, target
 		return fmt.Errorf("release response missing tag_name")
 	}
 	curNorm := normalizeVersion(u.currentVersion)
-	sameVersion := curNorm == tagNorm
+	upToDate := curNorm == tagNorm
+	if !upToDate && targetVersion == "" {
+		if curVer, ok := parseSemver(curNorm); ok {
+			if tagVer, ok := parseSemver(tagNorm); ok && compareSemver(curVer, tagVer) >= 0 {
+				upToDate = true
+			}
+		}
+	}
 
-	if sameVersion && (targetVersion == "" || checkOnly) {
-		_, err := fmt.Fprintf(out, "ccdeck is already up to date (v%s)\n", tagNorm)
+	if upToDate && (targetVersion == "" || checkOnly) {
+		_, err := fmt.Fprintf(out, "ccdeck is already up to date (%s)\n", displayVersion(u.currentVersion))
 		return err
 	}
 
@@ -237,6 +246,119 @@ func (u *updater) resolveTarget() (string, error) {
 
 func normalizeVersion(v string) string {
 	return strings.TrimPrefix(strings.TrimSpace(v), "v")
+}
+
+type semver struct {
+	major   int
+	minor   int
+	patch   int
+	commits int
+	pre     string
+}
+
+func parseSemver(v string) (semver, bool) {
+	s := normalizeVersion(v)
+	if s == "" {
+		return semver{}, false
+	}
+	s, _, _ = strings.Cut(s, "+")
+	core, pre, hasPre := strings.Cut(s, "-")
+	if hasPre && pre == "" {
+		return semver{}, false
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return semver{}, false
+	}
+	var nums [3]int
+	for i, p := range parts {
+		n, ok := parseDigits(p)
+		if !ok {
+			return semver{}, false
+		}
+		nums[i] = n
+	}
+	commits := 0
+	if n, ok := parseGitDescribeAhead(pre); ok {
+		commits = n
+		pre = ""
+	}
+	return semver{major: nums[0], minor: nums[1], patch: nums[2], commits: commits, pre: pre}, true
+}
+
+func parseGitDescribeAhead(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	s = strings.TrimSuffix(s, "-dirty")
+	countStr, hash, ok := strings.Cut(s, "-g")
+	if !ok || len(hash) < 4 {
+		return 0, false
+	}
+	for i := 0; i < len(hash); i++ {
+		c := hash[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return 0, false
+		}
+	}
+	n, ok := parseDigits(countStr)
+	if !ok || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseDigits(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
+}
+
+func compareSemver(a, b semver) int {
+	if c := cmp.Compare(a.major, b.major); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.minor, b.minor); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.patch, b.patch); c != 0 {
+		return c
+	}
+	switch {
+	case a.pre == b.pre:
+		return cmp.Compare(a.commits, b.commits)
+	case a.pre == "":
+		return 1
+	case b.pre == "":
+		return -1
+	}
+	ap := strings.Split(a.pre, ".")
+	bp := strings.Split(b.pre, ".")
+	for i := 0; i < len(ap) && i < len(bp); i++ {
+		if ap[i] == bp[i] {
+			continue
+		}
+		an, aNum := parseDigits(ap[i])
+		bn, bNum := parseDigits(bp[i])
+		switch {
+		case aNum && bNum:
+			return cmp.Compare(an, bn)
+		case aNum:
+			return -1
+		case bNum:
+			return 1
+		default:
+			return cmp.Compare(ap[i], bp[i])
+		}
+	}
+	return cmp.Compare(len(ap), len(bp))
 }
 
 func displayVersion(v string) string {

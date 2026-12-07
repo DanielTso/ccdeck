@@ -175,6 +175,9 @@ func (v *liveView) Update(msg tea.Msg) tea.Cmd {
 	case tea.KeyPressMsg:
 		return v.key(msg)
 	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return nil
+		}
 		if i := v.paneAt(msg.X, msg.Y); i >= 0 {
 			id := v.slots[i]
 			now := v.env.now()
@@ -740,8 +743,10 @@ func (v *liveView) pane(i, w, h int) []string {
 	if ok {
 		if p != nil && p.back > 0 {
 			bottom = st.accent.Render(" ↑" + itoa(p.back) + " paused · " + keyLabel(v.env.keys.Bottom, 1) + " to follow ")
-		} else if s.Live != nil && s.Live.Name != "" {
-			bottom = st.muted.Render(" " + s.Live.Name + " ")
+		} else if s.Live != nil {
+			if name := oneLine(s.Live.Name); name != "" {
+				bottom = st.muted.Render(" " + name + " ")
+			}
 		}
 	}
 
@@ -823,9 +828,9 @@ func (v *liveView) paneHead(s core.Session, w int) []string {
 		return nil
 	}
 	sep := st.faint.Render(" · ")
-	facts := st.text.Render(projectName(s.ProjectDir))
+	facts := st.text.Render(oneLine(projectName(s.ProjectDir)))
 	if s.Model != "" {
-		facts += sep + st.muted.Render(shortModel(s.Model))
+		facts += sep + st.muted.Render(oneLine(shortModel(s.Model)))
 	}
 	facts += sep + st.gaugeInline(s) + sep + st.muted.Render(fmtCost(s.CostKind, s.CostUSD))
 	head := []string{st.bold.Render(truncate(oneLine(s.Title), w)), truncate(facts, w)}

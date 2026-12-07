@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -493,5 +494,60 @@ func TestCompactionForgetsContext(t *testing.T) {
 	acc = foldLines(reply, boundary("2026-01-10T10:04:00.000Z", true))
 	if st := acc.State(); st.ContextTokens != 63666 {
 		t.Errorf("sidechain compaction: context = %d, want 63666 (the main thread's)", st.ContextTokens)
+	}
+}
+
+type oversizedReaderAt struct {
+	prefix []byte
+	total  int64
+}
+
+func (o oversizedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= o.total {
+		return 0, io.EOF
+	}
+	n := 0
+	if off < int64(len(o.prefix)) {
+		k := copy(p, o.prefix[off:])
+		n += k
+		off += int64(k)
+		p = p[k:]
+	}
+	for len(p) > 0 && off < o.total {
+		if off == o.total-1 {
+			p[0] = '\n'
+		} else {
+			p[0] = 'x'
+		}
+		n++
+		off++
+		p = p[1:]
+	}
+	if off >= o.total {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestReadLineAtBounded(t *testing.T) {
+	short := []byte("{\"a\":1}\n" + string(bytes.Repeat([]byte("y"), 100)) + "\n")
+	if _, err := readLineAtBounded(bytes.NewReader(short), 8, 64); !errors.Is(err, ErrStaleState) {
+		t.Errorf("readLineAtBounded oversized: err = %v, want ErrStaleState", err)
+	}
+	if _, err := readLineAtBounded(bytes.NewReader(short), 0, 64); err != nil {
+		t.Errorf("readLineAtBounded within limit: err = %v", err)
+	}
+	if _, err := readLineAtBounded(bytes.NewReader(short), -1, 64); !errors.Is(err, ErrStaleState) {
+		t.Errorf("readLineAtBounded negative offset: err = %v, want ErrStaleState", err)
+	}
+
+	r := oversizedReaderAt{prefix: []byte(`{"type":"user","message":{"content":"`), total: maxLineBytes + 1024}
+	st := State{
+		V:      StateVersion,
+		Offset: r.total,
+		Text:   TextOffsets{CustomTitle: noLine, AITitle: noLine, FirstPrompt: 0, LastPrompt: noLine},
+	}
+	if _, err := RestoreAccumulator(st, r); !errors.Is(err, ErrStaleState) {
+		t.Errorf("RestoreAccumulator(oversized line): err = %v, want ErrStaleState", err)
 	}
 }

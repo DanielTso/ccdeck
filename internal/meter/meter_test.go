@@ -349,6 +349,21 @@ func TestReadDirSkipsWhatIsNotAStateFile(t *testing.T) {
 	if _, err := ReadDir(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("missing directory: err = %v, want ErrNotExist", err)
 	}
+
+	sym := filepath.Join(dir, "sym-report.json")
+	if err := os.Symlink(filepath.Join(dir, id+".json"), sym); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Read(sym); !errors.Is(err, errFormat) {
+		t.Errorf("Read(symlink): err = %v, want errFormat", err)
+	}
+	got, err = ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].SessionID != id {
+		t.Errorf("ReadDir with symlink = %+v, want only %s", got, id)
+	}
 }
 
 func TestCleanup(t *testing.T) {

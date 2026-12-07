@@ -403,6 +403,12 @@ func extractMarkdownPaths(entries []core.Entry, projectDir string) []string {
 	seen := make(map[string]bool)
 	var out []string
 
+	var (
+		evalProjectDir     string
+		evalProjectChecked bool
+		evalProjectOK      bool
+	)
+
 	for i := len(entries) - 1; i >= 0; i-- {
 		text := entries[i].Text
 		if text == "" {
@@ -420,7 +426,8 @@ func extractMarkdownPaths(entries []core.Entry, projectDir string) []string {
 				}
 			}
 			p := strings.TrimPrefix(raw, "file://")
-			if !filepath.IsAbs(p) {
+			isRel := !filepath.IsAbs(p)
+			if isRel {
 				if projectDir == "" {
 					continue
 				}
@@ -433,6 +440,27 @@ func extractMarkdownPaths(entries []core.Entry, projectDir string) []string {
 			info, err := os.Lstat(p)
 			if err != nil || !info.Mode().IsRegular() {
 				continue
+			}
+			if isRel {
+				if !evalProjectChecked {
+					evalProjectChecked = true
+					resolved, err := filepath.EvalSymlinks(projectDir)
+					if err == nil {
+						evalProjectDir = resolved
+						evalProjectOK = true
+					}
+				}
+				if !evalProjectOK {
+					continue
+				}
+				evalTarget, err := filepath.EvalSymlinks(p)
+				if err != nil {
+					continue
+				}
+				rel, err := filepath.Rel(evalProjectDir, evalTarget)
+				if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+					continue
+				}
 			}
 			seen[p] = true
 			out = append(out, p)

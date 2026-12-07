@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DanielTso/ccdeck/internal/config"
 	"github.com/DanielTso/ccdeck/internal/core"
@@ -1228,4 +1230,123 @@ func TestDoctorTabLauncher(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestTUIOptionsWithSaveConcurrent(t *testing.T) {
+	isolate(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	writeFile(t, cfgPath, "theme = \"ember\"\n")
+
+	loaded, err := loadConfig(settings{configPath: cfgPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := demo.New(demo.Options{})
+	l := newLauncher(loaded.Config, settings{})
+	o := tuiOptionsWithSave(loaded, "", st, l)
+
+	const workers = 8
+	const iters = 10
+	errs := make(chan error, workers*iters)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				theme := "ember"
+				if (id+i)%2 == 1 {
+					theme = "paper"
+				}
+				if err := o.SaveSettings(tui.SavedSettings{
+					Theme: theme,
+					Layout: tui.Layout{
+						PreviewRatio: 0.5,
+						LivePanes:    4,
+					},
+				}); err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent SaveSettings failed: %v", err)
+	}
+	if _, err := config.Load(cfgPath); err != nil {
+		t.Fatalf("config unreadable after concurrent saves: %v", err)
+	}
+}
+
+func TestShortIDMultibyteUTF8(t *testing.T) {
+	in := "αβγδεζηθικλμ"
+	got := shortID(in)
+	if !utf8.ValidString(got) {
+		t.Fatalf("shortID(%q) = %q is invalid UTF-8", in, got)
+	}
+	if gotRunes := len([]rune(got)); gotRunes != 8 {
+		t.Errorf("rune count = %d, want 8 (%q)", gotRunes, got)
+	}
+	if got != "αβγδεζηθ" {
+		t.Errorf("shortID(%q) = %q, want αβγδεζηθ", in, got)
+	}
+}
+
+func TestDoctorUnsetHomeWithAgyDir(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("PATH", t.TempDir())
+
+	agyDir := isolateAgy(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	writeFile(t, cfgPath, "theme = \"ember\"\n")
+
+	out, err := run(t, "doctor", "--agy-dir", agyDir, "--config", cfgPath)
+	if err != nil {
+		t.Fatalf("doctor failed with unset HOME: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Claude directory",
+		"not run:",
+		"Antigravity CLI directory",
+		"1 session transcript",
+		"colour profile",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDoctorUnsetHomeWithClaudeDir(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("ANTIGRAVITY_CLI_DIR", "")
+	t.Setenv("PATH", t.TempDir())
+
+	claudeDir := isolate(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	writeFile(t, cfgPath, "theme = \"ember\"\n")
+
+	out, err := run(t, "doctor", "--claude-dir", claudeDir, "--config", cfgPath)
+	if err != nil {
+		t.Fatalf("doctor failed with unset HOME: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Claude directory",
+		"Antigravity CLI directory",
+		"not run:",
+		"colour profile",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor output lacks %q:\n%s", want, out)
+		}
+	}
 }

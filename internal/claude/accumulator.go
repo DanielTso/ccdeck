@@ -208,15 +208,24 @@ func RestoreAccumulator(st State, r io.ReaderAt) (*Accumulator, error) {
 	return a, nil
 }
 
-// readLineAt reads the complete line starting at off.
 func readLineAt(r io.ReaderAt, off int64) ([]byte, error) {
-	br := bufio.NewReader(io.NewSectionReader(r, off, 1<<62))
+	return readLineAtBounded(r, off, maxLineBytes)
+}
+
+func readLineAtBounded(r io.ReaderAt, off, maxLine int64) ([]byte, error) {
+	if off < 0 {
+		return nil, fmt.Errorf("%w: negative offset %d", ErrStaleState, off)
+	}
+	br := bufio.NewReaderSize(io.NewSectionReader(r, off, maxLine+1), 64*1024)
 	line, err := br.ReadBytes('\n')
 	if errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%w: no complete line at offset %d", ErrStaleState, off)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read line at %d: %w", off, err)
+	}
+	if int64(len(line)) > maxLine {
+		return nil, fmt.Errorf("%w: line at offset %d exceeds %d bytes", ErrStaleState, off, maxLine)
 	}
 	return line, nil
 }
@@ -264,6 +273,14 @@ func (a *Accumulator) isMain(l *wireLine) bool {
 	main := tf.accept(l)
 	a.st.ThreadKnown, a.st.SidechainFile = tf.known, tf.sidechainFile
 	return main
+}
+
+// Skip records an oversized or skipped line of length bytes at offset without
+// decoding its contents, keeping Offset, Lines, and Skipped aligned.
+func (a *Accumulator) Skip(offset, length int64) {
+	a.st.Offset = offset + length
+	a.st.Lines++
+	a.st.Skipped++
 }
 
 // Line folds one transcript line. It implements Sink.

@@ -65,12 +65,14 @@ Run it first when Claude Code or Antigravity CLI changes a file format.`,
 // doctorClaudeDir reports on the Claude directory and runs the index over
 // it once.
 func doctorClaudeDir(ctx context.Context, w io.Writer, s settings, cfg config.Config) error {
-	p, err := claude.ResolvePaths(s.claudeDir)
-	if err != nil {
-		return err
-	}
 	row := func(k, format string, args ...any) {
 		_, _ = fmt.Fprintf(w, "  %-14s %s\n", k, fmt.Sprintf(format, args...))
+	}
+	p, err := claude.ResolvePaths(s.claudeDir)
+	if err != nil {
+		_, _ = fmt.Fprintln(w, "\nClaude directory")
+		row("status", "not run: %v", err)
+		return nil
 	}
 
 	_, _ = fmt.Fprintf(w, "\nClaude directory  %s\n", tildePath(p.Dir))
@@ -210,12 +212,14 @@ func doctorLogger(buf *bytes.Buffer) *slog.Logger {
 // doctorAgyDir reports on the Antigravity CLI directory and runs the agy store
 // over it once.
 func doctorAgyDir(ctx context.Context, w io.Writer, s settings, cfg config.Config) error {
-	p, err := agy.ResolvePaths(s.agyDir)
-	if err != nil {
-		return err
-	}
 	row := func(k, format string, args ...any) {
 		_, _ = fmt.Fprintf(w, "  %-14s %s\n", k, fmt.Sprintf(format, args...))
+	}
+	p, err := agy.ResolvePaths(s.agyDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(w, "\nAntigravity CLI directory\n")
+		row("status", "not run: %v", err)
+		return nil
 	}
 
 	_, _ = fmt.Fprintf(w, "\nAntigravity CLI directory  %s\n", tildePath(p.Dir))

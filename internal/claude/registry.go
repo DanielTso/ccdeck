@@ -41,6 +41,14 @@ var registryName = regexp.MustCompile(`^[0-9]+\.json$`)
 // recently updated wins). Unreadable or malformed files are skipped, and a
 // missing dir means no live sessions.
 func ReadRegistry(dir string, pc ProcessChecker) ([]Registration, error) {
+	if fi, err := os.Lstat(dir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	} else if fi.Mode()&fs.ModeSymlink != 0 {
+		return nil, nil
+	}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -51,7 +59,7 @@ func ReadRegistry(dir string, pc ProcessChecker) ([]Registration, error) {
 	bySession := map[string]int{}
 	var regs []Registration
 	for _, e := range ents {
-		if e.IsDir() || !registryName.MatchString(e.Name()) {
+		if !e.Type().IsRegular() || !registryName.MatchString(e.Name()) {
 			continue
 		}
 		r, ok := readRegistration(filepath.Join(dir, e.Name()))

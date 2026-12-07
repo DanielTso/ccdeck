@@ -39,7 +39,7 @@ the live ones, and hands the terminal to claude or agy when you want to resume o
 	flags.String("agy-dir", "", "Antigravity CLI directory (default $ANTIGRAVITY_CLI_DIR, else ~/.gemini/antigravity-cli)")
 	flags.String("config", "", "config file (default $XDG_CONFIG_HOME/ccdeck/config.toml)")
 	flags.String("theme", "", "colour theme, overriding the config file")
-	flags.Bool("demo", false, "use synthetic demo data instead of reading the Claude directory")
+	flags.Bool("demo", false, "use synthetic demo data instead of reading the Claude and Antigravity CLI directories")
 
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.AddCommand(newListCmd(), newShowCmd(), newDoctorCmd(), newStatuslineCmd(), newVersionCmd(), newUpdateCmd(), newCompletionCmd())

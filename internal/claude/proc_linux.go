@@ -4,9 +4,10 @@ package claude
 
 import (
 	"bytes"
-	"os"
 	"strconv"
 )
+
+const maxProcStatBytes = 64 << 10
 
 // SystemProcesses returns the ProcessChecker for this machine. On Linux it
 // reads /proc/<pid>/stat and compares the process start time, so a registry
@@ -16,7 +17,10 @@ func SystemProcesses() ProcessChecker { return procChecker{root: "/proc"} }
 type procChecker struct{ root string }
 
 func (p procChecker) Alive(pid int, procStart string) bool {
-	stat, err := os.ReadFile(p.root + "/" + strconv.Itoa(pid) + "/stat")
+	if pid <= 0 {
+		return false
+	}
+	stat, err := readFileBounded(p.root+"/"+strconv.Itoa(pid)+"/stat", maxProcStatBytes)
 	if err != nil {
 		return false
 	}

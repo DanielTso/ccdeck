@@ -53,20 +53,25 @@ type line struct {
 	err  bool
 }
 
-func prompt(s string) line                    { return line{kind: core.EntryPrompt, text: s} }
-func say(s string) line                       { return line{kind: core.EntryText, text: s} }
-func think(s string) line                     { return line{kind: core.EntryThinking, text: s} }
-func use(tool, s string) line                 { return line{kind: core.EntryToolUse, tool: tool, text: s} }
-func result(s string) line                    { return line{kind: core.EntryToolResult, text: s} }
-func failed(s string) line                    { return line{kind: core.EntryToolResult, text: s, err: true} }
-func command(s string) line                   { return line{kind: core.EntryCommand, text: s} }
-func compacted(s string) line                 { return line{kind: core.EntryCompact, text: s} }
-func agent(typ, desc, model string) agentSpec { return agentSpec{typ, desc, model} }
+func prompt(s string) line    { return line{kind: core.EntryPrompt, text: s} }
+func say(s string) line       { return line{kind: core.EntryText, text: s} }
+func think(s string) line     { return line{kind: core.EntryThinking, text: s} }
+func use(tool, s string) line { return line{kind: core.EntryToolUse, tool: tool, text: s} }
+func result(s string) line    { return line{kind: core.EntryToolResult, text: s} }
+func failed(s string) line    { return line{kind: core.EntryToolResult, text: s, err: true} }
+func command(s string) line   { return line{kind: core.EntryCommand, text: s} }
+func compacted(s string) line { return line{kind: core.EntryCompact, text: s} }
+func agent(typ, desc, model string, convo ...line) agentSpec {
+	return agentSpec{typ: typ, desc: desc, model: model, convo: convo}
+}
 func res(cpu float64, rssMB int64, procs int) *core.Resources {
 	return &core.Resources{CPUPercent: cpu, RSSBytes: rssMB << 20, ProcCount: procs}
 }
 
-type agentSpec struct{ typ, desc, model string }
+type agentSpec struct {
+	typ, desc, model string
+	convo            []line
+}
 
 // spec describes one invented session.
 type spec struct {
@@ -98,9 +103,28 @@ var specs = []spec{
 		context: 124_300, window: window, cost: core.CostClaude, turns: 6, active: true,
 		resources: res(46.2, 312, 4),
 		agents: []agentSpec{
-			agent("Explore", "Find every caller of Limiter.Allow", haiku),
-			agent("general-purpose", "Draft metric names that follow the existing conventions", sonnet),
-			agent("code-reviewer", "Review the tenant limiter diff for races", opus),
+			agent("Explore", "Find every caller of Limiter.Allow", haiku,
+				prompt("Find every caller of Limiter.Allow in the repository."),
+				think("Searching for Limiter.Allow references across internal/ and cmd/."),
+				use("Grep", "Limiter\\.Allow"),
+				result("internal/http/middleware.go:42\ninternal/admin/handler.go:88\ninternal/jobs/worker.go:120"),
+				use("Read", "internal/http/middleware.go"),
+				result("func RateLimit(lim *ratelimit.Limiter) func(http.Handler) http.Handler {"),
+				say("Found 3 callers of `Limiter.Allow`: `http/middleware.go:42` (per-request tenant key available), `admin/handler.go:88` (global admin budget), and `jobs/worker.go:120` (background worker global budget)."),
+			),
+			agent("general-purpose", "Draft metric names that follow the existing conventions", sonnet,
+				prompt("Draft Prometheus metric names for tenant rate limiting following existing conventions."),
+				use("Grep", "prometheus\\.NewCounterVec"),
+				result("internal/metrics/http.go:14: orbit_http_requests_total\ninternal/metrics/queue.go:19: orbit_queue_jobs_dropped_total"),
+				say("Recommended metrics following `orbit_<subsystem>_<noun>_<unit>`:\n- `orbit_ratelimit_requests_rejected_total` (labels: `tenant`, `reason`)\n- `orbit_ratelimit_tokens_remaining` (gauge, label: `tenant`)"),
+			),
+			agent("code-reviewer", "Review the tenant limiter diff for races", opus,
+				prompt("Review internal/ratelimit/tenant.go for data races and edge cases."),
+				use("Read", "internal/ratelimit/tenant.go"),
+				result("type TenantLimiter struct { mu sync.Mutex; buckets map[string]*bucket }"),
+				think("Check whether bucket refill and map eviction share the mutex."),
+				say("Locking around `buckets` is race-free. One edge case: stale tenant buckets are never evicted if idle — consider an LRU or periodic sweep on `Allow`."),
+			),
 		},
 		convo: []line{
 			prompt("The rate limiter is global right now. Refactor it to use a token bucket per tenant, and add metrics for rejected requests so we can alert on them."),
@@ -148,8 +172,18 @@ var specs = []spec{
 		context: 191_400, window: window, cost: core.CostEstimated, turns: 23,
 		resources: res(0.6, 248, 3),
 		agents: []agentSpec{
-			agent("Explore", "List packages with no internal dependencies", haiku),
-			agent("general-purpose", "Write BUILD files for the proto packages", sonnet),
+			agent("Explore", "List packages with no internal dependencies", haiku,
+				prompt("List Go packages in lattice that have zero internal dependencies."),
+				use("Bash", "go list -f '{{.ImportPath}} {{.Imports}}' ./..."),
+				result("lattice/proto/v1 ...\nlattice/util/clock ...\nlattice/util/backoff ..."),
+				say("Identified 14 leaf packages with only stdlib or external dependencies: `proto/v1`, `util/clock`, `util/backoff`, and 11 sibling utilities."),
+			),
+			agent("general-purpose", "Write BUILD files for the proto packages", sonnet,
+				prompt("Generate BUILD.bazel targets for the proto packages."),
+				use("Write", "proto/v1/BUILD.bazel"),
+				result("Created proto/v1/BUILD.bazel (+28 lines)"),
+				say("Added `proto_library` and `go_proto_library` targets under `proto/v1/BUILD.bazel` and verified `bazel build //proto/...` passes."),
+			),
 		},
 		convo: []line{
 			prompt("Start migrating the build to Bazel. Begin with the leaf packages and keep make working until everything is ported."),

@@ -40,8 +40,14 @@ func (s *Store) refreshMeters() {
 		return
 	}
 	s.watchMeters()
-	ents, err := os.ReadDir(s.meterDir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	var ents []os.DirEntry
+	if fi, err := os.Lstat(s.meterDir); err == nil && fi.IsDir() {
+		var readErr error
+		ents, readErr = os.ReadDir(s.meterDir)
+		if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+			s.log.Warn("index: read meter directory", "err", readErr)
+		}
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		s.log.Warn("index: read meter directory", "err", err)
 	}
 	seen := make(map[string]bool, len(ents))
@@ -86,18 +92,29 @@ func (s *Store) refreshMeters() {
 	}
 }
 
-// watchMeters watches the meter directory once it exists, and again when
-// it was removed and made anew (removing a directory ends its watch).
 func (s *Store) watchMeters() {
 	if s.w == nil {
 		return
 	}
-	fi, err := os.Stat(s.meterDir)
-	exists := err == nil && fi.IsDir()
-	if exists && !s.meterWatched {
-		s.watchDir(s.meterDir)
+	fi, err := os.Lstat(s.meterDir)
+	if err != nil || !fi.IsDir() {
+		if s.meterInfo != nil {
+			_ = s.w.Remove(s.meterDir)
+			s.meterInfo = nil
+		}
+		return
 	}
-	s.meterWatched = exists
+	if s.meterInfo != nil && os.SameFile(s.meterInfo, fi) && slices.Contains(s.w.WatchList(), s.meterDir) {
+		return
+	}
+	if s.meterInfo != nil {
+		_ = s.w.Remove(s.meterDir)
+	}
+	if err := s.watchDir(s.meterDir); err == nil {
+		s.meterInfo = fi
+	} else {
+		s.meterInfo = nil
+	}
 }
 
 // publishLimits publishes the rate limits the reports of this store's own

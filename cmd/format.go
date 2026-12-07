@@ -30,10 +30,12 @@ func clip(s string, w int) string { return ansi.Truncate(s, w, "…") }
 // shortID is the abbreviation commands print; show accepts any unique
 // prefix. Ids come from file names, so they are cleaned too.
 func shortID(id string) string {
-	if len(id) > 8 {
-		id = id[:8]
+	id = clean(id)
+	runes := []rune(id)
+	if len(runes) > 8 {
+		return string(runes[:8])
 	}
-	return clean(id)
+	return id
 }
 
 // cleanPath is a path from a transcript, abbreviated and cleaned.

@@ -18,23 +18,30 @@ func (s *Store) addWatches() {
 	if s.w == nil {
 		return
 	}
-	s.watchDir(s.paths.Dir)
-	s.watchDir(s.paths.SessionsDir())
+	_ = s.watchDir(s.paths.Dir)
+	s.watchRealDir(s.paths.SessionsDir())
 	s.watchTree(s.paths.ProjectsDir())
 }
 
-func (s *Store) watchDir(dir string) {
+func (s *Store) watchRealDir(dir string) {
+	if fi, err := os.Lstat(dir); err == nil && fi.IsDir() {
+		_ = s.watchDir(dir)
+	}
+}
+
+func (s *Store) watchDir(dir string) error {
 	err := s.w.Add(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fsnotify.ErrClosed) {
 		s.log.Warn("index: watch", "dir", dir, "err", err)
 	}
+	return err
 }
 
 // watchTree watches root and every directory below it.
 func (s *Store) watchTree(root string) {
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
-			s.watchDir(p)
+			_ = s.watchDir(p)
 		}
 		return nil // unreadable entries are left to the sweep
 	})
@@ -104,7 +111,13 @@ func (s *Store) onEvent(ev fsnotify.Event) bool {
 		if name != s.meterDir && (strings.HasPrefix(base, ".") || !strings.HasSuffix(base, ".json")) {
 			return false
 		}
-		s.mark(func(p *pending) { p.meter = true })
+		reset := name == s.meterDir && ev.Has(fsnotify.Remove|fsnotify.Rename)
+		s.mark(func(p *pending) {
+			p.meter = true
+			if reset {
+				p.meterReset = true
+			}
+		})
 		return true
 	case name == projects:
 		if ev.Has(fsnotify.Create) {
@@ -112,16 +125,23 @@ func (s *Store) onEvent(ev fsnotify.Event) bool {
 			s.mark(func(p *pending) { p.sweep = true })
 			return true
 		}
+		if ev.Has(fsnotify.Remove | fsnotify.Rename) {
+			s.mark(func(p *pending) { p.sweep = true })
+			return true
+		}
 		return false
 	case name == sessions:
 		if ev.Has(fsnotify.Create) {
-			s.watchDir(name)
+			s.watchRealDir(name)
 			s.mark(func(p *pending) { p.registry = true })
 			return true
 		}
 		return false
 	case dir == sessions:
 		s.mark(func(p *pending) { p.registry = true })
+		return true
+	case dir == projects && ev.Has(fsnotify.Remove|fsnotify.Rename):
+		s.mark(func(p *pending) { p.sweep = true })
 		return true
 	case dir == s.paths.Dir:
 		return false // settings, history and the like

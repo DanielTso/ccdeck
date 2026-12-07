@@ -36,7 +36,8 @@ func New() Sampler {
 }
 
 type cpuSample struct {
-	ticks      uint64
+	rootStart  uint64
+	nodes      map[procKey]uint64
 	at         time.Time
 	lastCPUPct float64
 }
@@ -80,48 +81,56 @@ func (s *linuxSampler) sampleAt(procDir string, rootPID int, now time.Time) *cor
 			at:       now,
 			valid:    true,
 		}
-		for pid := range s.prev {
-			if _, alive := procs[pid]; !alive {
+		for pid, prev := range s.prev {
+			p, alive := procs[pid]
+			if !alive || p.startTime != prev.rootStart {
 				delete(s.prev, pid)
 			}
 		}
 	}
 
-	totalRSS, totalTicks, _, procCount, ok := walkTree(s.cache, rootPID)
+	tree, ok := walkTree(s.cache, rootPID)
 	if !ok {
 		return nil
 	}
 
 	var cpuPct float64
-	if prev, hasPrev := s.prev[rootPID]; hasPrev {
-		elapsed := s.cache.at.Sub(prev.at)
-		if elapsed < s.minCPUWindow {
-			// Keep the previous baseline intact and reuse lastCPUPct so
-			// back-to-back polls neither spike nor zero out CPU%.
-			cpuPct = prev.lastCPUPct
-		} else {
-			if totalTicks > prev.ticks {
-				deltaSec := float64(totalTicks-prev.ticks) / clkTck
-				cpuPct = 100.0 * deltaSec / elapsed.Seconds()
-			}
-			s.prev[rootPID] = cpuSample{
-				ticks:      totalTicks,
-				at:         s.cache.at,
-				lastCPUPct: cpuPct,
-			}
-		}
-	} else {
+	if prev, hasPrev := s.prev[rootPID]; !hasPrev || prev.rootStart != tree.rootStart {
 		s.prev[rootPID] = cpuSample{
-			ticks:      totalTicks,
+			rootStart:  tree.rootStart,
+			nodes:      tree.nodes,
 			at:         s.cache.at,
 			lastCPUPct: 0,
+		}
+	} else if elapsed := s.cache.at.Sub(prev.at); elapsed < s.minCPUWindow {
+		cpuPct = prev.lastCPUPct
+	} else {
+		var deltaTicks uint64
+		for key, curTicks := range tree.nodes {
+			if prevTicks, ok := prev.nodes[key]; ok {
+				if curTicks > prevTicks {
+					deltaTicks += curTicks - prevTicks
+				}
+			} else if key.startTime >= tree.rootStart {
+				deltaTicks += curTicks
+			}
+		}
+		if deltaTicks > 0 {
+			deltaSec := float64(deltaTicks) / clkTck
+			cpuPct = 100.0 * deltaSec / elapsed.Seconds()
+		}
+		s.prev[rootPID] = cpuSample{
+			rootStart:  tree.rootStart,
+			nodes:      tree.nodes,
+			at:         s.cache.at,
+			lastCPUPct: cpuPct,
 		}
 	}
 
 	return &core.Resources{
 		CPUPercent: cpuPct,
-		RSSBytes:   totalRSS,
-		ProcCount:  procCount,
+		RSSBytes:   tree.rssBytes,
+		ProcCount:  tree.procCount,
 	}
 }
 
@@ -167,7 +176,7 @@ func readProcStatBounded(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		return nil, fs.ErrInvalid
 	}
 	return io.ReadAll(io.LimitReader(f, maxProcStatBytes))
@@ -184,7 +193,13 @@ func parseProcStat(dirPID int, stat []byte, pageSize int64) (procInfo, bool) {
 		return procInfo{}, false
 	}
 	fields := bytes.Fields(stat[closeIdx+1:]) // fields[0] is field 3 (state)
-	const rssIdx = 24 - 3
+	const (
+		ppidIdx      = 4 - 3
+		utimeIdx     = 14 - 3
+		stimeIdx     = 15 - 3
+		startTimeIdx = 22 - 3
+		rssIdx       = 24 - 3
+	)
 	if len(fields) <= rssIdx || len(fields[0]) == 0 {
 		return procInfo{}, false
 	}
@@ -192,15 +207,19 @@ func parseProcStat(dirPID int, stat []byte, pageSize int64) (procInfo, bool) {
 	case 'Z', 'X', 'x':
 		return procInfo{}, false
 	}
-	ppid, err := strconv.Atoi(string(fields[4-3]))
+	ppid, err := strconv.Atoi(string(fields[ppidIdx]))
 	if err != nil {
 		return procInfo{}, false
 	}
-	utime, err := strconv.ParseUint(string(fields[14-3]), 10, 64)
+	utime, err := strconv.ParseUint(string(fields[utimeIdx]), 10, 64)
 	if err != nil {
 		return procInfo{}, false
 	}
-	stime, err := strconv.ParseUint(string(fields[15-3]), 10, 64)
+	stime, err := strconv.ParseUint(string(fields[stimeIdx]), 10, 64)
+	if err != nil {
+		return procInfo{}, false
+	}
+	startTime, err := strconv.ParseUint(string(fields[startTimeIdx]), 10, 64)
 	if err != nil {
 		return procInfo{}, false
 	}
@@ -209,8 +228,9 @@ func parseProcStat(dirPID int, stat []byte, pageSize int64) (procInfo, bool) {
 		return procInfo{}, false
 	}
 	return procInfo{
-		ppid:     ppid,
-		ticks:    utime + stime,
-		rssBytes: max(rssPages, 0) * pageSize,
+		ppid:      ppid,
+		startTime: startTime,
+		ticks:     utime + stime,
+		rssBytes:  max(rssPages, 0) * pageSize,
 	}, true
 }

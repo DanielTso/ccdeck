@@ -222,22 +222,37 @@ func ReadSubagentMeta(path string) (SubagentMeta, error) {
 	return m, nil
 }
 
-// openRegularBounded opens path for reading after verifying it is a regular
-// file no larger than maxBytes. Callers still wrap the returned file in
-// io.LimitReader when streaming so concurrent appends remain bounded.
-func openRegularBounded(path string, maxBytes int64) (*os.File, error) {
+// OpenRegular opens path for reading after verifying via Lstat and Stat that
+// it is a regular file (rejecting symlinks, FIFOs, devices, and directories)
+// and that the opened descriptor refers to the same file.
+func OpenRegular(path string) (*os.File, os.FileInfo, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("read %s: not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		_ = f.Close()
-		return nil, fmt.Errorf("read %s: not a regular file", path)
+		return nil, nil, fmt.Errorf("read %s: not a regular file", path)
+	}
+	return f, info, nil
+}
+
+func openRegularBounded(path string, maxBytes int64) (*os.File, error) {
+	f, info, err := OpenRegular(path)
+	if err != nil {
+		return nil, err
 	}
 	if info.Size() > maxBytes {
 		_ = f.Close()
@@ -246,9 +261,9 @@ func openRegularBounded(path string, maxBytes int64) (*os.File, error) {
 	return f, nil
 }
 
-// readFileBounded reads a regular file up to maxBytes, returning an error if
+// ReadFileBounded reads a regular file up to maxBytes, returning an error if
 // it is not a regular file or exceeds maxBytes.
-func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+func ReadFileBounded(path string, maxBytes int64) ([]byte, error) {
 	f, err := openRegularBounded(path, maxBytes)
 	if err != nil {
 		return nil, err
@@ -262,4 +277,8 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("read %s: larger than %d bytes", path, maxBytes)
 	}
 	return data, nil
+}
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	return ReadFileBounded(path, maxBytes)
 }

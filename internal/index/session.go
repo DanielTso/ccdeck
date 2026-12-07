@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"maps"
@@ -55,6 +56,10 @@ type file struct {
 // the usage happened.
 func (f *file) Line(offset int64, line []byte) {
 	f.acc.Line(offset, line)
+}
+
+func (f *file) Skip(offset, length int64) {
+	f.acc.Skip(offset, length)
 }
 
 // Reset starts over: the file shrank or was replaced.
@@ -117,18 +122,20 @@ func openFile(ctx context.Context, path string, c *cachedFile, th claude.Thresho
 // state points at, and the Tailer checks that the cached offset still ends
 // a line; any mismatch leaves f to be parsed from the start.
 func (f *file) resume(c *cachedFile) {
-	fi, err := os.Stat(f.path)
-	if err != nil || fi.Size() < c.State.Offset || c.FP == 0 && c.State.Offset > 0 {
+	if c.State.Offset <= 0 || c.FP == 0 {
+		return
+	}
+	r, fi, err := claude.OpenRegular(f.path)
+	if err != nil {
+		return
+	}
+	defer func() { _ = r.Close() }() // read-only
+	if fi.Size() < c.State.Offset {
 		return
 	}
 	if st := stampOf(fi); st.Size == c.Stamp.Size && st != c.Stamp {
 		return
 	}
-	r, err := os.Open(f.path)
-	if err != nil {
-		return
-	}
-	defer func() { _ = r.Close() }() // read-only
 	if fp, err := claude.Fingerprint(r, c.State.Offset); err != nil || fp != c.FP {
 		return
 	}
@@ -147,9 +154,12 @@ func (f *file) resume(c *cachedFile) {
 // ctx ends it stops between lines; the stamp then stays as it was, so the
 // rest is read next time.
 func (f *file) update(ctx context.Context) (changed bool, err error) {
-	fi, err := os.Stat(f.path)
+	fi, err := os.Lstat(f.path)
 	if err != nil {
 		return false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("read %s: not a regular file", f.path)
 	}
 	st := stampOf(fi)
 	if st == f.stamp {
@@ -163,7 +173,7 @@ func (f *file) update(ctx context.Context) (changed bool, err error) {
 	before := f.tail.Offset()
 	n, err := f.tail.ReadContext(ctx, f)
 	if err != nil {
-		return n > 0, err
+		return n > 0 || f.tail.Offset() != before, err
 	}
 	f.stamp = st
 	return n > 0 || f.tail.Offset() != before, nil

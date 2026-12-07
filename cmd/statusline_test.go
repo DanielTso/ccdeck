@@ -472,6 +472,8 @@ func TestFormatLine(t *testing.T) {
 		{"then cuts", full, 10, false, "ctx 81%! …"},
 		{"colour marks the warning", full, 0, true, "Opus · \x1b[1;31mctx 81%!\x1b[0m · $12.35 · 5h 63% resets in 2h10m"},
 		{"model id when there is no name", meter.Input{ModelID: "claude-x"}, 0, false, "claude-x"},
+		{"long model only truncated at width 10", meter.Input{ModelName: "claude-opus-4-6"}, 10, false, "claude-op…"},
+		{"long model only truncated at width 4", meter.Input{ModelName: "claude-opus-4-6"}, 4, false, "cla…"},
 		{"nothing known", meter.Input{}, 0, false, "ccdeck"},
 	}
 	for _, tt := range tests {

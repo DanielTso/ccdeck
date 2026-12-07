@@ -266,4 +266,47 @@ func TestBoundedReads(t *testing.T) {
 	if _, err := readHistory(dir, 1024); err == nil {
 		t.Error("history directory: want error")
 	}
+
+	sym := filepath.Join(dir, "link.json")
+	if err := os.Symlink(small, sym); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := OpenRegular(sym); err == nil {
+		t.Error("OpenRegular(symlink): want error")
+	}
+	if _, err := readFileBounded(sym, 1024); err == nil {
+		t.Error("readFileBounded(symlink): want error")
+	}
+
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	regBody := `{"pid":10,"sessionId":"s-real","status":"idle","updatedAt":1000}`
+	realReg := filepath.Join(sessDir, "10.json")
+	if err := os.WriteFile(realReg, []byte(regBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideReg := filepath.Join(dir, "outside.json")
+	if err := os.WriteFile(outsideReg, []byte(`{"pid":20,"sessionId":"s-sym","status":"idle","updatedAt":2000}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideReg, filepath.Join(sessDir, "20.json")); err != nil {
+		t.Fatal(err)
+	}
+	regs, err := ReadRegistry(sessDir, fakeProcs{10: "", 20: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(regs) != 1 || regs[0].SessionID != "s-real" {
+		t.Errorf("ReadRegistry with symlink entry = %+v, want only s-real", regs)
+	}
+
+	symSessDir := filepath.Join(dir, "sym-sessions")
+	if err := os.Symlink(sessDir, symSessDir); err != nil {
+		t.Fatal(err)
+	}
+	if regs, err := ReadRegistry(symSessDir, fakeProcs{10: ""}); err != nil || len(regs) != 0 {
+		t.Errorf("ReadRegistry(symlinked dir) = %+v, %v; want nil, nil", regs, err)
+	}
 }

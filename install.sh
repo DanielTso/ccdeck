@@ -93,7 +93,9 @@ cleanup() {
 	[ -n "${tmp_bin:-}" ] && rm -f "$tmp_bin"
 	return 0
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'trap - INT; cleanup; kill -INT $$' INT
+trap 'trap - TERM; cleanup; kill -TERM $$' TERM
 
 printf 'Downloading ccdeck %s (%s/%s)...\n' "$tag" "$os" "$arch"
 download "${base_url}/${archive}" "${tmp}/${archive}"

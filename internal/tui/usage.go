@@ -119,8 +119,11 @@ func (v *usageView) Update(msg tea.Msg) tea.Cmd {
 			v.move(1)
 		}
 	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft {
+			return nil
+		}
 		top, n := v.tableRows()
-		if i := v.offset + msg.Y - top; msg.Y >= top && msg.Y < top+n && i < len(v.rows) {
+		if i := v.offset + msg.Y - top; msg.Y >= top && msg.Y < top+n && i >= 0 && i < len(v.rows) {
 			v.pick(i)
 		}
 	}
@@ -475,7 +478,7 @@ func (v *usageView) modelTable(n int) []string {
 	// limits; the columns on the right give way first.
 	nameW := min(max(v.w/5, 10), 22)
 	for _, m := range v.modelNames()[:n] {
-		nameW = max(nameW, min(width(shortModel(m))+1, 22, v.w/3))
+		nameW = max(nameW, min(width(oneLine(shortModel(m)))+1, 22, v.w/3))
 	}
 	shareW := 0
 	for {
@@ -503,7 +506,7 @@ func (v *usageView) modelTable(n int) []string {
 	}
 	lines := []string{head}
 	for _, m := range v.modelNames()[:n] {
-		l := " " + st.text.Render(fit(shortModel(m), nameW))
+		l := " " + st.text.Render(fit(oneLine(shortModel(m)), nameW))
 		for _, c := range cols {
 			l += st.text.Render(fitRight(c.val(m), c.w))
 		}
@@ -579,6 +582,9 @@ func (v *usageView) sessionTable(n int) []string {
 	if len(v.rows) == 0 {
 		return append(lines, " "+st.muted.Render("No sessions yet."))
 	}
+	if n <= 0 || v.offset < 0 || v.offset >= len(v.rows) {
+		return lines
+	}
 	end := min(v.offset+n, len(v.rows))
 	now := v.env.now()
 	bins := make([][]int64, 0, end-v.offset)
@@ -632,7 +638,7 @@ func (v *usageView) sessionRow(s core.Session, selected bool, c usageCols, bins 
 	b.WriteString(marker + st.mark(s.Status()) + st.text.Render(" "))
 	b.WriteString(title.Render(fit(oneLine(s.Title), c.title)))
 	if c.model > 0 {
-		b.WriteString(gap + st.muted.Render(fit(shortModel(s.Model), c.model)))
+		b.WriteString(gap + st.muted.Render(fit(oneLine(shortModel(s.Model)), c.model)))
 	}
 	b.WriteString(gap + st.gauge(s, c.gauge))
 	var hour int64

@@ -176,3 +176,49 @@ func TestExtractMarkdownPathsAndReadMarkdownFile(t *testing.T) {
 		t.Error("readMarkdownFile should reject file exceeding 2 MiB")
 	}
 }
+
+func TestExtractMarkdownPathsConfinement(t *testing.T) {
+	outside := t.TempDir()
+	outsideDoc := filepath.Join(outside, "SECRET.md")
+	if err := os.WriteFile(outsideDoc, []byte("# Secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	insideDir := filepath.Join(proj, "docs")
+	if err := os.MkdirAll(insideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	insideDoc := filepath.Join(insideDir, "GUIDE.md")
+	if err := os.WriteFile(insideDoc, []byte("# Guide\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkDir := filepath.Join(proj, "linkdir")
+	if err := os.Symlink(outside, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	relOutside, err := filepath.Rel(proj, outsideDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries := []core.Entry{
+		{Kind: core.EntryText, Text: "Bad relative: " + relOutside + " and file://" + relOutside},
+		{Kind: core.EntryText, Text: "Bad symlink dir: linkdir/SECRET.md and file://linkdir/SECRET.md"},
+		{Kind: core.EntryText, Text: "Good relative: docs/GUIDE.md and good abs: " + outsideDoc},
+	}
+
+	got := extractMarkdownPaths(entries, proj)
+	want := []string{insideDoc, outsideDoc}
+	if len(got) != len(want) {
+		t.Fatalf("extractMarkdownPaths = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

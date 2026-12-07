@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -299,7 +300,11 @@ func tuiOptions(cfg config.Config, theme string, st core.Store, l core.Launcher)
 // to persist appearance changes back to the loaded config file.
 func tuiOptionsWithSave(loaded loadedConfig, flagTheme string, st core.Store, l core.Launcher) tui.Options {
 	o := tuiOptions(loaded.Config, flagTheme, st, l)
+	var saveMu sync.Mutex
 	o.SaveSettings = func(saved tui.SavedSettings) error {
+		saveMu.Lock()
+		defer saveMu.Unlock()
+
 		base, err := config.Load(loaded.path)
 		if err != nil {
 			return err

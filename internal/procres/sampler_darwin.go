@@ -3,11 +3,8 @@
 package procres
 
 import (
-	"bytes"
 	"context"
 	"os/exec"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -36,7 +33,7 @@ type darwinSampler struct {
 func defaultRunPS() ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
 	defer cancel()
-	return exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=,rss=,%cpu=").Output()
+	return exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=,state=,rss=,%cpu=").Output()
 }
 
 func (s *darwinSampler) Sample(rootPID int) *core.Resources {
@@ -59,7 +56,7 @@ func (s *darwinSampler) sampleAt(rootPID int, now time.Time) *core.Resources {
 		if err != nil {
 			return nil
 		}
-		procs := parsePSOutput(out)
+		procs := parseDarwinPSOutput(out)
 		s.cache = procSnapshot{
 			procs:    procs,
 			children: buildChildren(procs),
@@ -67,45 +64,13 @@ func (s *darwinSampler) sampleAt(rootPID int, now time.Time) *core.Resources {
 			valid:    true,
 		}
 	}
-	totalRSS, _, totalCPU, procCount, ok := walkTree(s.cache, rootPID)
+	tree, ok := walkTree(s.cache, rootPID)
 	if !ok {
 		return nil
 	}
 	return &core.Resources{
-		CPUPercent: totalCPU,
-		RSSBytes:   totalRSS,
-		ProcCount:  procCount,
+		CPUPercent: tree.cpuPct,
+		RSSBytes:   tree.rssBytes,
+		ProcCount:  tree.procCount,
 	}
-}
-
-func parsePSOutput(out []byte) map[int]procInfo {
-	procs := make(map[int]procInfo)
-	for _, line := range bytes.Split(out, []byte{'\n'}) {
-		fields := strings.Fields(string(line))
-		if len(fields) < 4 {
-			continue
-		}
-		pid, err := strconv.Atoi(fields[0])
-		if err != nil || pid <= 0 {
-			continue
-		}
-		ppid, err := strconv.Atoi(fields[1])
-		if err != nil {
-			continue
-		}
-		rssKB, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil {
-			continue
-		}
-		cpu, err := strconv.ParseFloat(fields[3], 64)
-		if err != nil {
-			continue
-		}
-		procs[pid] = procInfo{
-			ppid:     ppid,
-			rssBytes: max(rssKB, 0) * 1024,
-			cpuPct:   max(cpu, 0),
-		}
-	}
-	return procs
 }
