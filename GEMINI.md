@@ -38,4 +38,5 @@ GOOS=freebsd go build ./...
 
 - Always use HTTPS for `origin` (`https://github.com/DanielTso/ccdeck.git`), never SSH.
 - Update `CHANGELOG.md` before tagging a release (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`). GoReleaser publishes release binaries on tag push.
+- **Keep the GitHub Wiki in sync**: During PRs, updates, commits, releases, tags, and pushes that affect user-facing features, CLI flags, config, architecture, or release versions, clone `https://github.com/DanielTso/ccdeck.wiki.git` (HTTPS), update all affected wiki pages, verify internal wiki links, commit, and push to the wiki's `master` branch.
 - Do not commit untracked scratch or local handoff files.
