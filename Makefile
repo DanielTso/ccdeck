@@ -19,7 +19,7 @@ install: ## Install ccdeck into $GOBIN / $GOPATH/bin
 
 .PHONY: test
 test: ## Run all tests with the race detector
-	go test -race -cover ./...
+	go test -count=1 -race -cover ./...
 
 .PHONY: test-short
 test-short: ## Run fast tests only
